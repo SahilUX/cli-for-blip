@@ -3,7 +3,9 @@
 // Reverse-engineered from Blip 1.2.6 (Go core, storj.io/drpc v0.0.32, service
 // /rpc.Service/{GetState,Dispatch}, events packed as protobuf Any). Needs Node >= 22.
 // Every command except status and stop starts the native engine in the background if it isn't running.
-// Sends only to the signed-in account's own devices; matching is by device id or exact name, case-insensitive.
+// Sends to the signed-in account's own devices by default; matching is by device id or exact name, case-insensitive.
+// Sending to other people's devices (accepted contacts) is off until a person turns it on in a terminal, and then every
+// such send needs that person's password, which is read only from a hidden prompt or --password-file (exit 5 otherwise).
 //   blip login [email]            sign in with the code Blip emails you
 //   blip logout                   sign out and remove this device from the account (exit 4: removal not confirmed)
 //   blip send <path>... [--to d]  send files/folders to one of your devices, wait for completion
@@ -11,8 +13,10 @@
 //   blip decline <id>             decline an incoming transfer
 //   blip folder [path]            show or set where incoming files are saved
 //   blip auto-accept [on|off]     show or set whether transfers from your own devices are saved without asking
+//   blip contacts                 list accepted contacts and their devices (needs allow-others)
+//   blip config allow-others      turn on sending to contacts and set its password (terminal only)
 //   blip devices | transfers [id] | status | start | stop
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { resolve, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync, readSync, fstatSync, rmSync, renameSync, chmodSync, realpathSync, statSync, lstatSync, readlinkSync } from 'node:fs';
 import { homedir, hostname, type, release } from 'node:os';
@@ -39,6 +43,10 @@ const USAGE = `usage: blip <command>
   decline <id>                           decline an incoming transfer
   folder [path]                          show or set the folder incoming files are saved to
   auto-accept [on|off]                   show or set saving your own devices' transfers without asking
+  send <path>... --to-contact <name|email> [--contact-device <id>] [--password-file <file>]
+                                         send to an accepted contact (off until: blip config allow-others)
+  contacts                               list accepted contacts and their devices
+  config [allow-others [on|off]]         show or change whether sending to contacts is allowed
   devices                                list your own devices
   transfers [id]                         list transfers and their state
   status                                 show whether Blip runs and who is signed in
@@ -55,6 +63,12 @@ const entries = (list, tag) => list.filter((f) => f.tag === tag).map((f) => { co
 const safe = (v) => String(v).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
+const gateDie = (msg) => die(msg, 5);                                                      // exit 5: the send-to-contacts gate said no, so ask the person
+const key = (n) => n.normalize('NFC').toLowerCase();
+// True when a path, or any hop of a link chain behind it, is under /dev, /proc or /sys. Checking each hop matters: /proc/self/fd links resolve to some other file.
+// A password file may sit in /dev/shm (plain files in RAM).
+const special = (p, shm = false) => /^\/(dev|proc|sys)(\/|$)/.test(p) && !(shm && /^\/dev\/shm\//.test(p));
+const sys = (p, shm = false) => { for (let i = 0; i < 40; i++) { if (special(p, shm)) return true; let t; try { t = readlinkSync(p); } catch { return false; } p = resolve(dirname(p), t); } return true; };
 
 // Whatever answers on the socket sees your email, sign-in code and file paths, so it must be yours.
 function checkSock() {
@@ -301,6 +315,135 @@ async function ensureReceiveFolder() {
 }
 const config = () => { try { const c = JSON.parse(readFileSync(CONFIG, 'utf8')); return c && typeof c === 'object' ? c : {}; } catch { return {}; } };
 
+// Other people's devices. State.users (500) also lists accepted contacts: user.email (1), display_name (2), id (8), a flag
+// at 9 that is set on exactly the users who have devices listed and are not you, is_self (10), and devices (7) of id (1) and kind (2).
+// Reading field 9 as "accepted contact" is inferred from one account's state, not documented. Other people's devices have no names.
+function contactsIn(st) {
+  const users = fields(st.find((f) => f.tag === 500)?.value ?? Buffer.alloc(0));
+  const out = [];
+  for (const { key: userId, val } of entries(users, 1)) {
+    const u = fields(val); const g = (t) => u.find((f) => f.tag === t);
+    if (g(10)?.value === 1 || g(9)?.value !== 1) continue;                                // not a contact (yourself, or someone Blip lists without a contact flag)
+    const email = str(g(1)), name = str(g(2));
+    if (!userId || !email || (g(8) && str(g(8)) !== userId)) return null;                // doesn't look the way we think it does: say so rather than guess
+    const devices = entries(u, 7).map(({ val: dev }) => { const d = fields(dev); return { deviceId: str(d.find((f) => f.tag === 1)), kind: d.find((f) => f.tag === 2)?.value ?? 0 }; });
+    if (devices.some((d) => !d.deviceId)) return null;
+    out.push({ userId, email, name, devices });
+  }
+  return out;
+}
+const who = (c) => `${c.name ? `${safe(c.name)} ` : ''}<${safe(c.email)}>`;
+
+// The gate for sending to other people. Off by default. Turning it on stores a scrypt hash of a password in the config
+// directory (never the password), and every send to a contact has to present that password, from a hidden prompt on a
+// terminal or from --password-file, never from a flag, an environment variable or stdin. It is a guard against an agent
+// that follows the documented path, not a boundary against code running as you: that code can edit this file, open a
+// terminal of its own or talk to the engine's socket directly.
+const GATE = `${dirname(CONFIG)}/contacts-gate.json`;
+const ENABLE = 'run `blip config allow-others` yourself in a terminal; it sets the password every send to a contact then needs';
+const GATE_TRIES = 3, GATE_LOCK_S = 15 * 60, GATE_LOCK_MAX_S = 24 * 3600, PASSWORD_MIN = 10, USED_KEPT = 50;
+const SCRYPT = { N: 1 << 15, r: 8, p: 1, keylen: 32 };
+const scrypt = (pw, salt, p) => scryptSync(pw.normalize('NFC'), salt, p.keylen, { N: p.N, r: p.r, p: p.p, maxmem: 256 * p.N * p.r });
+// null: off. { broken }: a file is there that can't be trusted, which counts as locked, never as off by mistake.
+function readGate() {
+  let text;
+  try { text = readFileSync(GATE, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? null : { broken: `can't read ${GATE} (${e.code})` }; }
+  try {
+    const g = JSON.parse(text), p = g.scrypt;
+    const salt = Buffer.from(g.salt, 'base64'), hash = Buffer.from(g.hash, 'base64');
+    if (g.v !== 1 || !p || !Number.isInteger(p.N) || p.N < 1 << 14 || p.N > 1 << 17 || (p.N & (p.N - 1)) || p.r !== 8 || p.p !== 1 || p.keylen !== 32 || salt.length !== 16 || hash.length !== 32
+      || !Number.isInteger(g.failures) || g.failures < 0 || !Number.isFinite(g.lockedUntil) || g.lockedUntil < 0
+      || (g.used !== undefined && !(Array.isArray(g.used) && g.used.length <= USED_KEPT && g.used.every((u) => typeof u === 'string' && u.length < 200)))) throw new Error('bad');
+    return { scrypt: p, salt, hash, failures: g.failures, lockedUntil: g.lockedUntil, used: g.used ?? [] };
+  } catch { return { broken: `${GATE} is damaged` }; }
+}
+function writeGate(g) {
+  mkdirSync(dirname(GATE), { recursive: true, mode: 0o700 });
+  const tmp = `${GATE}.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify({ v: 1, scrypt: g.scrypt, salt: g.salt.toString('base64'), hash: g.hash.toString('base64'), failures: g.failures, lockedUntil: g.lockedUntil, ...(g.used?.length ? { used: g.used } : {}) }) + '\n', { mode: 0o600 });
+  renameSync(tmp, GATE);
+}
+// One checker at a time, so parallel guesses can't all read the same counter.
+async function gateLocked(fn) {
+  const path = `${GATE}.lock`, deadline = Date.now() + 20000;
+  mkdirSync(dirname(GATE), { recursive: true, mode: 0o700 });
+  for (;;) {
+    try { writeFileSync(path, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    let holder, age;
+    try { holder = Number(readFileSync(path, 'utf8')); age = Date.now() - statSync(path).mtimeMs; } catch { continue; }
+    if ((holder > 0 && !running(holder)) || age > 30000) { rmSync(path, { force: true }); continue; }
+    if (Date.now() > deadline) gateDie('another blip command is checking the password; try again in a moment');
+    await sleep(100);
+  }
+  try { return fn(); } finally { rmSync(path, { force: true }); }
+}
+const wait = (until) => { const m = Math.max(1, Math.ceil((until - Date.now()) / 60000)); return m >= 90 ? `${Math.ceil(m / 60)} hours` : `${m} minute${m === 1 ? '' : 's'}`; };
+const lockedMsg = (until) => `sending to contacts is locked for ${wait(until)} after too many wrong passwords. Wait, or turn it off and on again yourself in a terminal (blip config allow-others off, then on)`;
+// Cheap checks that need no password: is it on, and is it locked?
+function gateOpen() {
+  const g = readGate();
+  if (!g) gateDie(`sending to other people's devices is off. To turn it on, ${ENABLE}`);
+  if (g.broken) gateDie(`${g.broken}, so sending to contacts stays off. Remove it with \`blip config allow-others off\`, then turn it on again in a terminal`);
+  if (g.lockedUntil > Date.now()) gateDie(lockedMsg(g.lockedUntil));
+}
+// Counts the try before looking at it, so an attempt that is killed or runs in parallel still counts.
+// `file` is the password file's identity, if it came from one: a file that already paid for a send can't pay for another.
+async function checkPassword({ pw, file }) {
+  const refusal = await gateLocked(() => {                                                 // returns why it said no; process.exit would skip the lock's cleanup
+    const g = readGate();
+    if (!g || g.broken) return 'sending to contacts is off';
+    if (g.lockedUntil > Date.now()) return lockedMsg(g.lockedUntil);
+    if (file && g.used.includes(file)) return 'that password file was already used for an earlier send. A password covers one send: ask the person for a new one';
+    const tries = g.failures + 1;
+    const lock = tries >= GATE_TRIES ? Date.now() + Math.min(GATE_LOCK_S * 2 ** (tries - GATE_TRIES), GATE_LOCK_MAX_S) * 1000 : 0;
+    writeGate({ ...g, failures: tries, lockedUntil: lock });
+    if (timingSafeEqual(scrypt(pw, g.salt, g.scrypt), g.hash)) { writeGate({ ...g, failures: 0, lockedUntil: 0, used: file ? [...g.used, file].slice(-USED_KEPT) : g.used }); return ''; }
+    return lock ? `wrong password. ${lockedMsg(lock)}` : `wrong password (${GATE_TRIES - tries} more ${GATE_TRIES - tries === 1 ? 'try' : 'tries'} before it locks)`;
+  });
+  if (refusal) gateDie(refusal);
+}
+const terminal = () => process.stdin.isTTY && process.stderr.isTTY;
+// Reads a line from the terminal with echo off. Only a real terminal counts: a pipe, a file or a closed stdin gets no prompt.
+function promptHidden(question) {
+  return new Promise((done) => {
+    const input = process.stdin; let line = '';
+    input.setRawMode(true); input.setEncoding('utf8'); input.resume();                    // echo off before the prompt shows, so even a fast paste isn't echoed
+    process.stderr.write(question);
+    const end = (v) => { input.setRawMode(false); input.pause(); input.off('data', onData); process.stderr.write('\n'); done(v); };
+    const onData = (chunk) => {
+      for (const c of chunk.replace(/\x1b\[[0-9;]*[A-Za-z~]/g, '')) {                      // arrow and function keys send escape sequences
+        if (c === '\r' || c === '\n') return end(line);
+        if (c === '\x03') { input.setRawMode(false); die('\ncancelled', 130); }
+        if (c === '\x04' && !line) { input.setRawMode(false); die('\ncancelled: no password given', 1); }
+        if (c === '\x7f' || c === '\b') line = [...line].slice(0, -1).join('');
+        else if (c >= ' ') line += c;
+      }
+    };
+    input.on('data', onData);
+  });
+}
+function readPasswordFile(path) {
+  const p = resolve(path);
+  // Not stdin by another name: /dev/stdin, /proc/self/fd/0 and a pipe are routes the person never typed into. Judge the path before resolving it, since a pipe has no real path.
+  const refuse = () => gateDie(`refusing ${p}: a password file has to be a regular file, not a pipe, stdin or something under /dev, /proc or /sys`);
+  if (sys(p, true)) refuse();
+  let real; try { real = realpathSync(p); } catch { gateDie(`password file not found: ${p}`); }
+  let st; try { st = statSync(real); } catch (e) { gateDie(`can't read ${p} (${e.code})`); }
+  if (sys(real, true) || !st.isFile()) refuse();
+  if (st.uid !== process.getuid()) gateDie(`refusing ${p}: it is not owned by you`);
+  if (st.size > 1024) gateDie(`refusing ${p}: too big for a password`);
+  const text = readFileSync(real, 'utf8').replace(/\r?\n$/, '');
+  if (!text || /[\r\n]/.test(text)) gateDie(`${p} must hold the password on one line`);
+  const id = statSync(real, { bigint: true });
+  return { pw: text, file: `${id.dev}:${id.ino}:${id.birthtimeNs}:${id.mtimeNs}:${id.size}` };
+}
+// The password for this send, as { pw, file }: --password-file, else a hidden prompt on a terminal, else nothing. Never a flag, an environment variable or stdin.
+async function askPassword(question) {
+  if (flag['password-file']) return readPasswordFile(flag['password-file']);
+  if (terminal()) return { pw: await promptHidden(question) };
+  return gateDie('no password. blip takes it only from a hidden prompt on a terminal or from --password-file <file>, never from a flag, an environment variable or stdin. An agent must ask the person for it (in T3: request_secret with delivery "file") and pass that file');
+}
+
 process.on('uncaughtException', (e) => {
   if (e.syscall === 'connect') console.error(`Blip not reachable at ${SOCK} (${e.code}). It may have exited, see ${LOG} (set BLIP_SOCK if the socket lives elsewhere)`);
   else console.error(safe(e.message).slice(0, 500));
@@ -309,8 +452,11 @@ process.on('uncaughtException', (e) => {
 process.on('unhandledRejection', (e) => { throw e; });
 
 let opts;
+// The password for sending to contacts is never a flag: a flag is something an agent can fill in by itself.
+const beforeDashes = process.argv.slice(2, process.argv.includes('--', 2) ? process.argv.indexOf('--', 2) : undefined);
+if (beforeDashes.some((a) => /^--password(=|$)/.test(a))) die('blip does not take the password as a flag. Type it at the prompt, or pass --password-file <file> (an agent asks the person for it, in T3 with request_secret and delivery "file")', 2);
 try {
-  opts = parseArgs({ allowPositionals: true, tokens: true, options: { to: { type: 'string', short: 't' }, name: { type: 'string' }, dir: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+  opts = parseArgs({ allowPositionals: true, tokens: true, options: { to: { type: 'string', short: 't' }, 'to-contact': { type: 'string' }, 'contact-device': { type: 'string' }, 'password-file': { type: 'string' }, name: { type: 'string' }, dir: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
 } catch (e) { die(`${e.message}\n${USAGE}`, 2); }
 const [cmd, ...args] = opts.positionals; const { values: flag } = opts;
 const there = (p) => { try { lstatSync(p); return true; } catch { return false; } };   // a dangling link is there too
@@ -320,21 +466,24 @@ for (const t of opts.tokens) {
   if (t.kind === 'option' && there(raw)) die(`"${raw}" is a file but reads as an option. Put paths after -- (blip send -- <path>...) or start them with ./`, 2);
 }
 if (!cmd || cmd === 'help' || flag.help) { console.log(USAGE); process.exit(cmd || flag.help ? 0 : 2); }
-if (!['login', 'logout', 'send', 'accept', 'decline', 'folder', 'auto-accept', 'devices', 'transfers', 'status', 'start', 'stop'].includes(cmd)) die(USAGE, 2);
+if (!['login', 'logout', 'send', 'accept', 'decline', 'folder', 'auto-accept', 'contacts', 'config', 'devices', 'transfers', 'status', 'start', 'stop'].includes(cmd)) die(USAGE, 2);
+for (const f of ['contact-device', 'password-file']) {
+  if (flag[f] !== undefined && flag['to-contact'] === undefined) die(`--${f} only goes with send --to-contact${f === 'password-file' && cmd === 'config' ? ' (a new password is typed at a terminal prompt)' : ''}`, 2);
+}
+if (flag['to-contact'] !== undefined && cmd !== 'send') die('--to-contact only goes with send', 2);
 
 // send: check everything that doesn't need the app before starting it.
 const T = process.env.BLIP_TIMEOUT_S?.trim();
 const timeout = T ? Number(T) : 300;
 let abs = [];
 if (cmd === 'send') {
-  if (!args.length) die('usage: blip send <path>... [--to <device>]', 2);
+  if (!args.length) die('usage: blip send <path>... [--to <device> | --to-contact <name or email>]', 2);
+  if (flag.to !== undefined && flag['to-contact'] !== undefined) die('--to and --to-contact are different things: --to is one of your own devices, --to-contact is another person. Pass one', 2);
   if (args.some((p) => !p.trim())) die('empty path (an unset variable?)', 2);
   if (!(timeout > 0 && Number.isFinite(timeout))) die(`BLIP_TIMEOUT_S must be a positive number of seconds, not "${T}"`, 2);
   abs = args.map((p) => resolve(p));
   for (const p of abs) if (!existsSync(p)) die(`not found: ${p}`);
   // The app would read /dev/zero, a FIFO or /proc/self/environ like a file, and opens /dev/stdin as its own: only plain files and folders go.
-  // Check every hop of a link chain as well as the resolved path, since /proc/self/fd links resolve to some other file.
-  const sys = (p) => { for (let i = 0; i < 40; i++) { if (/^\/(dev|proc|sys)(\/|$)/.test(p)) return true; let t; try { t = readlinkSync(p); } catch { return false; } p = resolve(dirname(p), t); } return true; };
   for (const p of abs) { const st = statSync(p); if (!(st.isFile() || st.isDirectory()) || sys(p) || sys(realpathSync(p))) die(`refusing to send ${p}: not a regular file or folder`); }
   // Darwin volumes commonly ignore case and normalize Unicode. Be conservative
   // even on case-sensitive volumes rather than risk sending credential data.
@@ -361,6 +510,40 @@ if (cmd === 'send') {
       if (contains(resolved, data)) die(`refusing to send ${p}: it contains Blip's own data, including your session`);
     }
   }
+}
+
+// Sending to other people: the cheap gate checks (on? locked?) come before the app starts.
+if (cmd === 'send' && flag['to-contact'] !== undefined) {
+  if (!flag['to-contact'].trim()) die('empty --to-contact (an unset variable?)', 2);
+  gateOpen();
+}
+if (cmd === 'contacts') { if (args.length) die('usage: blip contacts', 2); gateOpen(); }
+
+if (cmd === 'config') {
+  const [what, how, ...extra] = args;
+  if (what && (what !== 'allow-others' || (how && !['on', 'off'].includes(how)) || extra.length)) die('usage: blip config [allow-others [on|off]]', 2);
+  const gate = readGate();
+  if (!what) {
+    console.log(`sending to contacts is ${gate ? (gate.broken ? `off (${gate.broken})` : gate.lockedUntil > Date.now() ? `on, locked for ${wait(gate.lockedUntil)}` : 'on') : 'off'}`);
+    if (!gate) console.log(`to turn it on, ${ENABLE}`);
+    process.exit(0);
+  }
+  if (how === 'off') {                                                                     // turning it off needs no password: it only closes the door
+    rmSync(GATE, { force: true });
+    console.log('sending to contacts is off');
+    process.exit(0);
+  }
+  if (!terminal()) gateDie('turning on sending to other people needs a person at a terminal, because it sets the password an agent must not be able to choose. Run `blip config allow-others` yourself');
+  if (gate?.broken) gateDie(`${gate.broken}. Run \`blip config allow-others off\` first, then turn it on again`);
+  if (gate) { gateOpen(); console.error('it is already on; to change the password, give the current one first'); await checkPassword(await askPassword('current password: ')); }
+  else console.error(`This lets \`blip send --to-contact\` send files to other people's devices, once the password below is given for each send.\nChoose it yourself and don't give it to an agent. At least ${PASSWORD_MIN} characters; a passphrase works well.`);
+  const { pw } = await askPassword('new password: ');
+  if ([...pw].length < PASSWORD_MIN || /[\x00-\x1f\x7f]/.test(pw)) die(`the password has to be at least ${PASSWORD_MIN} characters, with no control characters`);
+  if (pw !== (await askPassword('again: ')).pw) die('the two passwords differ; nothing changed');
+  const salt = randomBytes(16);
+  writeGate({ scrypt: SCRYPT, salt, hash: scrypt(pw, salt, SCRYPT), failures: 0, lockedUntil: 0 });
+  console.log('sending to contacts is on. Only a hash of the password is stored, in ' + GATE);
+  process.exit(0);
 }
 
 if (cmd === 'decline') {
@@ -429,6 +612,16 @@ if (cmd === 'start') {
   } catch (e) { die(`lost contact with Blip while signing out: ${safe(e.message).slice(0, 200)}; ${pending}`, 3); }
   if (!removalLogged(from, me.deviceId)) die(`signed out of ${safe(me.email)} on this machine, but Blip did not confirm that it removed this device from your account, so the device may still be listed there. Remove it in Blip on another device, or run blip login and then blip logout while online (see ${LOG})`, 4);
   console.error(`signed out of ${safe(me.email)} and removed this device from your account`);
+} else if (cmd === 'contacts') {
+  await signedIn();
+  const { synced: fresh } = await ownDevices();                                            // also checks that the state reads the way we expect
+  if (!fresh) console.error(`note: ${unsyncedNote().replace('your devices', 'your contacts')}`);
+  const list = contactsIn(await getState());
+  if (!list) die("can't read your contacts (is this a supported Blip version?)");
+  for (const c of list) {
+    if (!c.devices.length) console.log(`${safe(c.name)}\t${safe(c.email)}\t`);
+    for (const d of c.devices) console.log(`${safe(c.name)}\t${safe(c.email)}\t${safe(d.deviceId)}\tkind ${d.kind}`);
+  }
 } else if (cmd === 'devices') {
   await signedIn();
   const { devices, synced: fresh } = await ownDevices();
@@ -489,17 +682,44 @@ if (cmd === 'start') {
 } else if (cmd === 'send') {
   await signedIn();
   const { devices, synced: fresh } = await ownDevices();
-  const others = devices.filter((d) => !d.isThis);
-  const remembered = typeof config().to === 'string' ? config().to : '';
-  // An unsynced list may miss a device of the same name, so it can't settle a name or pick the only device.
-  const device = flag.to || process.env.BLIP_TO || remembered || (fresh && others.length === 1 ? others[0].name : '');
-  if (!device) die('which device? pass --to <device> (see: blip devices). blip remembers it for next time', 2);
-  if (!fresh && !others.some((d) => d.deviceId === device)) die(`${unsyncedNote()}. To send anyway, pass the device id from blip devices with --to`);
-  const key = (n) => n.normalize('NFC').toLowerCase();
-  const matches = others.filter((d) => d.deviceId === device || key(d.name) === key(device));
-  if (matches.length !== 1) die(`${matches.length ? 'ambiguous' : 'no such'} device "${safe(device)}" among your own devices (see: blip devices)`);
-  if (flag.to) { mkdirSync(dirname(CONFIG), { recursive: true, mode: 0o700 }); writeFileSync(CONFIG, JSON.stringify({ ...config(), to: flag.to }) + '\n', { mode: 0o600 }); }
-  const peer = matches[0]; const id = randomUUID();
+  let peer, label;
+  if (flag['to-contact'] !== undefined) {
+    // Another person's device. Resolve who and which device first, so nobody types a password for a send that can't happen.
+    if (!fresh) die(`${unsyncedNote().replace('your devices', 'your contacts')}. Try again in a moment`);
+    const list = contactsIn(await getState());
+    if (!list) die("can't read your contacts (is this a supported Blip version?)");
+    const want = key(flag['to-contact'].trim());
+    const found = list.filter((c) => key(c.email) === want || (c.name && key(c.name) === want));
+    if (!found.length) die(`no such contact "${safe(flag['to-contact'])}": give a contact's exact name or email, see: blip contacts`);
+    if (found.length > 1) die(`"${safe(flag['to-contact'])}" matches ${found.length} contacts (${found.map(who).join(', ')}). Give the email of the one you mean`);
+    const [contact] = found;
+    if (!contact.devices.length) die(`${who(contact)} has no devices to send to`);
+    let device = contact.devices[0];
+    if (flag['contact-device'] !== undefined) {
+      device = contact.devices.find((d) => d.deviceId === flag['contact-device']);
+      if (!device) die(`${who(contact)} has no device "${safe(flag['contact-device'])}" (see: blip contacts)`);
+    } else if (contact.devices.length > 1) {
+      die(`${who(contact)} has ${contact.devices.length} devices and blip can't tell which you mean. Pass --contact-device <id> with one of: ${contact.devices.map((d) => `${safe(d.deviceId)} (kind ${d.kind})`).join(', ')}`);
+    }
+    // Name the person and the files before asking for the password, so the person typing it sees what they are approving.
+    console.error(`sending to ${who(contact)}, device ${safe(device.deviceId)} (kind ${device.kind}):`);
+    for (const p of abs.slice(0, 10)) console.error(`  ${safe(p)}`);
+    if (abs.length > 10) console.error(`  and ${abs.length - 10} more`);
+    await checkPassword(await askPassword('password: '));
+    peer = { userId: contact.userId, deviceId: device.deviceId }; label = contact.name || contact.email;
+  } else {
+    const others = devices.filter((d) => !d.isThis);
+    const remembered = typeof config().to === 'string' ? config().to : '';
+    // An unsynced list may miss a device of the same name, so it can't settle a name or pick the only device.
+    const device = flag.to || process.env.BLIP_TO || remembered || (fresh && others.length === 1 ? others[0].name : '');
+    if (!device) die('which device? pass --to <device> (see: blip devices). blip remembers it for next time', 2);
+    if (!fresh && !others.some((d) => d.deviceId === device)) die(`${unsyncedNote()}. To send anyway, pass the device id from blip devices with --to`);
+    const matches = others.filter((d) => d.deviceId === device || key(d.name) === key(device));
+    if (matches.length !== 1) die(`${matches.length ? 'ambiguous' : 'no such'} device "${safe(device)}" among your own devices (see: blip devices)`);
+    if (flag.to) { mkdirSync(dirname(CONFIG), { recursive: true, mode: 0o700 }); writeFileSync(CONFIG, JSON.stringify({ ...config(), to: flag.to }) + '\n', { mode: 0o600 }); }
+    peer = matches[0]; label = peer.name;
+  }
+  const id = randomUUID();
   // Leaving early doesn't cancel anything: the background app keeps the transfer and may still deliver it.
   const queued = `transfer ${id} stays queued in Blip and may still be delivered (check: blip transfers ${id})`;
   process.on('SIGINT', () => die(`interrupted; ${queued}`, 130));
@@ -510,7 +730,7 @@ if (cmd === 'start') {
   await dispatch('TransferCreateRequested', Buffer.concat([s(1, id), ld(2, peerId(peer))]));
   await dispatch('TransferAddContentRequested', Buffer.concat([s(1, id), ...abs.map((p) => s(2, p))]));
   await dispatch('TransferInviteRequested', Buffer.concat([s(1, id), ld(2, peerId(peer))]));
-  console.error(`transfer ${id} -> ${safe(peer.name)}`);
+  console.error(`transfer ${id} -> ${safe(label)}`);
   const begun = Date.now(), deadline = begun + timeout * 1000; let last = '';
   for (;;) {
     const t = (await transfers()).find((x) => x.id === id);

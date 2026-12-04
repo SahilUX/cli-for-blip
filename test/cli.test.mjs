@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, existsSync, readFileSync, statSync, realpathSync, symlinkSync, openSync, chmodSync, renameSync } from 'node:fs';
+import { scryptSync, randomBytes } from 'node:crypto';
 import { tmpdir, hostname } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,8 +28,10 @@ function encodeState(st) {
   const parts = [];
   if (st.email) parts.push(ld(201, Buffer.concat([s(203, st.email), s(204, st.deviceId ?? 'dev-here')])));
   else parts.push(ld(200, vi(1, st.reg ?? 0)));                        // Registration.status
-  const users = (st.users ?? []).map((u) => ld(1, Buffer.concat([s(1, u.id), ld(2, Buffer.concat([vi(10, u.self ? 1 : 0),
-    ...u.devices.map((d) => ld(7, Buffer.concat([s(1, d.id), ld(2, Buffer.concat([s(1, d.id), s(3, d.name), vi(6, d.here ? 1 : 0)]))])))]))])));
+  // A user's fields as Blip sends them: email 1, display name 2, devices 7, id 8, accepted-contact flag 9, is_self 10. A device has kind 2 and, only on your own, a name 3.
+  const users = (st.users ?? []).map((u) => ld(1, Buffer.concat([s(1, u.id), ld(2, Buffer.concat([
+    ...(u.email ? [s(1, u.email)] : []), ...(u.name ? [s(2, u.name)] : []), s(8, u.id8 ?? u.id), ...(u.contact ? [vi(9, 1)] : []), vi(10, u.self ? 1 : 0),
+    ...u.devices.map((d) => ld(7, Buffer.concat([s(1, d.id), ld(2, Buffer.concat([s(1, d.id), ...(d.kind ? [vi(2, d.kind)] : []), ...(d.name ? [s(3, d.name)] : []), vi(6, d.here ? 1 : 0)]))])))]))])));
   parts.push(ld(500, Buffer.concat(users)));
   if (st.synced ?? true) parts.push(ld(400, vi(3, 1)));          // Messaging.initial_sync_complete
   if (st.config) parts.push(ld(100, Buffer.concat([vi(2, st.config.autoAcceptDisabled ? 1 : 0), ...(st.config.folder ? [s(4, st.config.folder)] : [])])));
@@ -740,4 +743,342 @@ test('folder and auto-accept show the engine\'s settings and send changes', asyn
   assert.equal(str(folderEv.ev[0]), dir);
   assert.ok(made);
   assert.equal(st.events.find((e) => e.name === 'TransferSetAutoAccept').ev[0].value, 0);
+});
+
+// ---- Sending to other people's devices (accepted contacts), behind the password gate ----
+// All names, emails and ids below are made up.
+const CASEY = { id: 'user-casey', contact: true, email: 'casey@example.com', name: 'Casey Example', devices: [{ id: 'dev-casey', kind: 4 }] };
+const DANA = { id: 'user-dana', contact: true, email: 'dana@example.com', name: 'Dana Example', devices: [{ id: 'dev-dana-a', kind: 2 }, { id: 'dev-dana-b', kind: 4 }] };
+const DANA_TOO = { id: 'user-dana-too', contact: true, email: 'dana.too@example.com', name: 'dana example', devices: [{ id: 'dev-dana-too', kind: 2 }] };
+const STRANGER = { id: 'user-stranger', email: 'stranger@example.com', name: 'Stranger Example', devices: [] };   // Blip lists them, but they are no contact
+const CONTACT_USERS = [ME, CASEY, DANA, STRANGER];
+const PASSWORD = 'correct horse battery';
+const gateFile = (home) => join(dirname(paths(home).config), 'contacts-gate.json');
+// Writes what `blip config allow-others` would, so most tests don't need a terminal.
+function enableGate(home, password = PASSWORD, extra = {}) {
+  const salt = randomBytes(16), N = 1 << 15;
+  mkdirSync(dirname(gateFile(home)), { recursive: true });
+  writeFileSync(gateFile(home), JSON.stringify({ v: 1, scrypt: { N, r: 8, p: 1, keylen: 32 }, salt: salt.toString('base64'), hash: scryptSync(password, salt, 32, { N, r: 8, p: 1, maxmem: 64 << 20 }).toString('base64'), failures: 0, lockedUntil: 0, ...extra }) + '\n', { mode: 0o600 });
+}
+const gateState = (home) => JSON.parse(readFileSync(gateFile(home), 'utf8'));
+const passwordFile = (home, text = `${PASSWORD}\n`, name = 'pw') => { const f = join(home, name); writeFileSync(f, text, { mode: 0o600 }); return f; };
+const peerOf = (ev) => { const p = fields(ev[1].value); return [str(p.find((f) => f.tag === 1)), str(p.find((f) => f.tag === 2))]; };
+const sendTo = (home, sock, who, extra = [], env = {}, io) => blip(home, sock, ['send', 'a.txt', '--to-contact', who, ...extra], env, io);
+async function contactSetup(users = CONTACT_USERS, more = {}) {
+  const st = { email: 'me@example.com', users, ...more };
+  const ctx = await setup(st);
+  writeFileSync(join(ctx.home, 'a.txt'), 'hi');
+  return { st, ...ctx };
+}
+
+// Runs blip on a pseudo-terminal and types `answers` at its prompts (each ends in ": "), like a person would. Python's pty module does the terminal.
+const HAS_PTY = (() => { try { execFileSync('python3', ['-I', '-c', 'import pty']); return true; } catch { return false; } })();
+const PTY = `
+import os, pty, sys, json, select, base64
+cfg = json.loads(sys.argv[1]); answers = list(cfg['answers'])
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(cfg['cwd']); os.execvpe(cfg['argv'][0], cfg['argv'], cfg['env'])
+out = b''
+while True:
+    r, _, _ = select.select([fd], [], [], 30)
+    if not r: break
+    try: d = os.read(fd, 4096)
+    except OSError: break
+    if not d: break
+    out += d
+    if answers and d.endswith(b': '):
+        os.write(fd, answers.pop(0).encode() + b'\\r')
+_, status = os.waitpid(pid, 0)
+print(json.dumps({'code': os.waitstatus_to_exitcode(status), 'out': base64.b64encode(out).decode()}))
+`;
+function onTerminal(home, sock, args, answers) {                       // async: the fake Blip lives in this process and has to keep answering
+  const env = { PATH: process.env.PATH, HOME: home, BLIP_SOCK: sock, BLIP_APP: join(home, 'no-app') };
+  return new Promise((resolve, reject) => {
+    const p = spawn('python3', ['-I', '-c', PTY, JSON.stringify({ argv: [process.execPath, CLI, ...args], env, cwd: home, answers })], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let text = ''; p.stdout.on('data', (d) => (text += d)); p.on('error', reject);
+    p.on('close', () => { try { const r = JSON.parse(text); resolve({ code: r.code, out: Buffer.from(r.out, 'base64').toString().replace(/\r\n/g, '\n') }); } catch (e) { reject(e); } });
+  });
+}
+
+test('sending to contacts is off by default, and says how to turn it on', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  const file = passwordFile(home);
+  const results = [await sendTo(home, sock, 'casey@example.com'), await sendTo(home, sock, 'casey@example.com', ['--password-file', file]), await blip(home, sock, ['contacts'])];
+  const shown = await blip(home, sock, ['config']);
+  const made = existsSync(gateFile(home));
+  done();
+  for (const r of results) { assert.equal(r.code, 5); assert.match(r.err, /off/); assert.match(r.err, /blip config allow-others/); }
+  assert.equal(st.events.length, 0);
+  assert.equal(st.reads ?? 0, 0);                                      // refused before Blip was even asked
+  assert.match(shown.out, /sending to contacts is off/);
+  assert.equal(made, false);
+});
+
+test('turning it on needs a terminal: not a pipe, a file, a flag or an environment variable', async () => {
+  const { home, sock, done } = await contactSetup();
+  const piped = await blip(home, sock, ['config', 'allow-others'], { BLIP_PASSWORD: PASSWORD }, { input: `${PASSWORD}\n${PASSWORD}\n` });
+  const file = await blip(home, sock, ['config', 'allow-others', '--password-file', passwordFile(home)]);
+  const flagged = await blip(home, sock, ['config', 'allow-others', '--password', PASSWORD]);
+  const made = existsSync(gateFile(home));
+  done();
+  assert.equal(piped.code, 5); assert.match(piped.err, /needs a person at a terminal/);
+  assert.equal(file.code, 2); assert.match(file.err, /only goes with send --to-contact/);
+  assert.equal(flagged.code, 2); assert.match(flagged.err, /does not take the password as a flag/);
+  assert.equal(made, false);
+});
+
+test('contacts lists accepted contacts and their devices, not you and not strangers', async () => {
+  const { home, sock, done } = await contactSetup();
+  enableGate(home);
+  const r = await blip(home, sock, ['contacts']);
+  const extra = await blip(home, sock, ['contacts', 'x']);
+  done();
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, 'Casey Example\tcasey@example.com\tdev-casey\tkind 4\nDana Example\tdana@example.com\tdev-dana-a\tkind 2\nDana Example\tdana@example.com\tdev-dana-b\tkind 4\n');
+  assert.equal(extra.code, 2);
+});
+
+test('send --to-contact names the person, asks nothing on stdin, and sends to that user and device', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const r = await sendTo(home, sock, 'Casey EXAMPLE', ['--password-file', passwordFile(home)]);
+  const remembered = existsSync(paths(home).config), after = gateState(home);
+  done();
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(st.events.map((e) => e.name), ['TransferCreateRequested', 'TransferAddContentRequested', 'TransferInviteRequested']);
+  assert.deepEqual(peerOf(st.events[0].ev), ['user-casey', 'dev-casey']);
+  assert.deepEqual(peerOf(st.events[2].ev), ['user-casey', 'dev-casey']);
+  assert.match(r.err, /sending to Casey Example <casey@example.com>, device dev-casey \(kind 4\):\n  .*a\.txt\n/);
+  assert.equal(remembered, false);                                     // a contact is never remembered as the default device
+  assert.equal(after.failures, 0);
+  assert.doesNotMatch(r.err + r.out, new RegExp(PASSWORD));
+});
+
+test('the password file may or may not end in a newline', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const bare = await sendTo(home, sock, 'casey@example.com', ['--password-file', passwordFile(home, PASSWORD)]);
+  const crlf = await sendTo(home, sock, 'casey@example.com', ['--password-file', passwordFile(home, `${PASSWORD}\r\n`)]);
+  const two = await sendTo(home, sock, 'casey@example.com', ['--password-file', passwordFile(home, `${PASSWORD}\nmore\n`)]);
+  const none = await sendTo(home, sock, 'casey@example.com', ['--password-file', join(home, 'missing')]);
+  done();
+  assert.equal(bare.code, 0, bare.err); assert.equal(crlf.code, 0, crlf.err);
+  assert.equal(two.code, 5); assert.match(two.err, /one line/);
+  assert.equal(none.code, 5); assert.match(none.err, /not found/);
+  assert.equal(st.events.length, 6);
+});
+
+test('a password file pays for one send: the same file again is refused, a fresh one is not', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const file = passwordFile(home, undefined, 'one');
+  const first = await sendTo(home, sock, 'casey@example.com', ['--password-file', file]);
+  const again = await sendTo(home, sock, 'casey@example.com', ['--password-file', file]);
+  const afterAgain = gateState(home);
+  rmSync(file); passwordFile(home, undefined, 'one');                  // a new file at the same path is a new answer
+  const fresh = await sendTo(home, sock, 'casey@example.com', ['--password-file', file]);
+  done();
+  assert.equal(first.code, 0, first.err);
+  assert.equal(again.code, 5); assert.match(again.err, /already used for an earlier send/);
+  assert.equal(afterAgain.failures, 0);                                // that is a refusal, not a wrong guess
+  assert.equal(fresh.code, 0, fresh.err);
+  assert.equal(st.events.length, 6);
+});
+
+test('a wrong password sends nothing, counts, and locks after three tries, even for the right password', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const wrong = passwordFile(home, 'not the password\n', 'bad'), right = passwordFile(home);
+  const one = await sendTo(home, sock, 'casey@example.com', ['--password-file', wrong]);
+  const two = await sendTo(home, sock, 'casey@example.com', ['--password-file', wrong]);
+  const three = await sendTo(home, sock, 'casey@example.com', ['--password-file', wrong]);
+  const lockedAt = gateState(home);
+  const locked = await sendTo(home, sock, 'casey@example.com', ['--password-file', right]);
+  const listing = await blip(home, sock, ['contacts']);
+  const lockFile = existsSync(`${gateFile(home)}.lock`);
+  assert.equal(st.events.length, 0);
+  // The lock runs out: the right password works again and clears the count.
+  enableGate(home, PASSWORD, { failures: lockedAt.failures, lockedUntil: Date.now() - 1000 });
+  const later = await sendTo(home, sock, 'casey@example.com', ['--password-file', right]);
+  const cleared = gateState(home);
+  // A wrong try just after a lock ran out locks again, for longer.
+  enableGate(home, PASSWORD, { failures: 3, lockedUntil: Date.now() - 1000 });
+  const again = await sendTo(home, sock, 'casey@example.com', ['--password-file', wrong]);
+  const longer = gateState(home).lockedUntil - Date.now();
+  done();
+  for (const r of [one, two, three]) assert.equal(r.code, 5);
+  assert.match(one.err, /wrong password \(2 more tries before it locks\)/);
+  assert.match(two.err, /wrong password \(1 more try before it locks\)/);
+  assert.match(three.err, /wrong password\. sending to contacts is locked for 15 minutes/);
+  assert.equal(lockedAt.failures, 3);
+  assert.equal(locked.code, 5); assert.match(locked.err, /locked for \d+ minutes?/);
+  assert.equal(listing.code, 5); assert.match(listing.err, /locked/);   // a locked gate closes the listing too
+  assert.equal(lockFile, false);
+  assert.equal(later.code, 0, later.err);
+  assert.deepEqual([cleared.failures, cleared.lockedUntil], [0, 0]);
+  assert.equal(again.code, 5); assert.ok(longer > 25 * 60 * 1000, `second lock lasts ${longer} ms`);
+  assert.equal(st.events.length, 3);                                   // only the one that worked
+});
+
+test('parallel wrong guesses all count', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const wrong = passwordFile(home, 'not the password\n', 'bad');
+  const rs = await Promise.all(Array.from({ length: 6 }, () => sendTo(home, sock, 'casey@example.com', ['--password-file', wrong])));
+  const after = gateState(home);
+  done();
+  assert.ok(rs.every((r) => r.code === 5));
+  assert.equal(after.failures, 3);                                     // the lock held after the third; the others were refused unchecked
+  assert.ok(after.lockedUntil > Date.now());
+  assert.equal(st.events.length, 0);
+});
+
+test('the password has no route in except a prompt on a terminal and --password-file', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const file = passwordFile(home);
+  const asFlag = await sendTo(home, sock, 'casey@example.com', ['--password', PASSWORD]);
+  const asFlagEq = await sendTo(home, sock, 'casey@example.com', [`--password=${PASSWORD}`]);
+  const env = { BLIP_PASSWORD: PASSWORD, PASSWORD, BLIP_PASSWORD_FILE: file, BLIP_CONTACT_PASSWORD: PASSWORD };
+  const asEnv = await sendTo(home, sock, 'casey@example.com', [], env);
+  const piped = await sendTo(home, sock, 'casey@example.com', [], {}, { input: `${PASSWORD}\n` });
+  const devStdin = await sendTo(home, sock, 'casey@example.com', ['--password-file', '/dev/stdin'], {}, { input: `${PASSWORD}\n` });
+  const fromFile = await sendTo(home, sock, 'casey@example.com', ['--password-file', '/dev/stdin'], {}, { stdin: openSync(file, 'r') });
+  const procFd = await sendTo(home, sock, 'casey@example.com', ['--password-file', '/proc/self/fd/0'], {}, { stdin: openSync(file, 'r') });
+  symlinkSync('/dev/stdin', join(home, 'in-link'));
+  const viaLink = await sendTo(home, sock, 'casey@example.com', ['--password-file', join(home, 'in-link')], {}, { stdin: openSync(file, 'r') });
+  execFileSync('mkfifo', [join(home, 'pipe')]);
+  const fifo = await sendTo(home, sock, 'casey@example.com', ['--password-file', join(home, 'pipe')]);
+  const counted = gateState(home);
+  done();
+  for (const r of [asFlag, asFlagEq]) { assert.equal(r.code, 2); assert.match(r.err, /does not take the password as a flag/); }
+  for (const r of [asEnv, piped]) { assert.equal(r.code, 5); assert.match(r.err, /no password.*never from a flag, an environment variable or stdin/); }
+  for (const r of [devStdin, fromFile, procFd, viaLink, fifo]) { assert.equal(r.code, 5); assert.match(r.err, /refusing .*: a password file has to be a regular file/); }
+  assert.equal(st.events.length, 0);
+  assert.equal(counted.failures, 0);                                   // refused before any guess was checked
+});
+
+test('an unknown, unmatched or ambiguous contact fails clearly before any password is asked', async () => {
+  const { st, home, sock, done } = await contactSetup([ME, CASEY, DANA, DANA_TOO, STRANGER]);
+  enableGate(home);
+  const ask = (who, extra = []) => sendTo(home, sock, who, extra);   // no password given: any password error would show up as exit 5
+  const results = {};
+  for (const who of ['casey', 'Casey', 'example.com', 'Stranger Example', 'stranger@example.com', 'Pixel 8', 'user-casey', 'dev-casey']) results[who] = await ask(who);
+  const ambiguous = await ask('dana example');
+  const byEmail = await ask('dana.too@example.com');
+  const manyDevices = await ask('dana@example.com');
+  const badDevice = await ask('dana@example.com', ['--contact-device', 'dev-casey']);
+  const blank = await ask('  ');
+  const noDevices = await sendTo(home, sock, 'casey@example.com', ['--contact-device', 'nope']);
+  done();
+  for (const [who, r] of Object.entries(results)) { assert.equal(r.code, 1, who); assert.match(r.err, /no such contact/, who); }
+  assert.equal(ambiguous.code, 1); assert.match(ambiguous.err, /matches 2 contacts \(Dana Example <dana@example.com>, dana example <dana.too@example.com>\)\. Give the email/);
+  assert.equal(byEmail.code, 5); assert.match(byEmail.err, /sending to dana example <dana.too@example.com>, device dev-dana-too/);   // resolved; only the password is missing
+  assert.equal(manyDevices.code, 1); assert.match(manyDevices.err, /has 2 devices.*--contact-device <id> with one of: dev-dana-a \(kind 2\), dev-dana-b \(kind 4\)/);
+  assert.equal(badDevice.code, 1); assert.match(badDevice.err, /has no device "dev-casey"/);
+  assert.equal(blank.code, 2); assert.match(blank.err, /empty --to-contact/);
+  assert.equal(noDevices.code, 1); assert.match(noDevices.err, /has no device "nope"/);
+  assert.equal(st.events.length, 0);
+});
+
+test('a contact with several devices is sent to the one named, never a guessed one', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const r = await sendTo(home, sock, 'dana@example.com', ['--contact-device', 'dev-dana-b', '--password-file', passwordFile(home)]);
+  done();
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(peerOf(st.events[0].ev), ['user-dana', 'dev-dana-b']);
+});
+
+test('--to and --to-contact do not mix, and the contact flags need --to-contact', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const both = await blip(home, sock, ['send', 'a.txt', '--to', 'Pixel 8', '--to-contact', 'casey@example.com']);
+  const lone = await blip(home, sock, ['send', 'a.txt', '--to', 'Pixel 8', '--password-file', passwordFile(home)]);
+  const lone2 = await blip(home, sock, ['send', 'a.txt', '--to', 'Pixel 8', '--contact-device', 'dev-casey']);
+  const wrongCmd = await blip(home, sock, ['devices', '--to-contact', 'casey@example.com']);
+  done();
+  for (const r of [both, lone, lone2, wrongCmd]) assert.equal(r.code, 2);
+  assert.match(both.err, /different things/); assert.match(lone.err, /--password-file only goes with send --to-contact/);
+  assert.equal(st.events.length, 0);
+});
+
+test('sends to your own devices stay ungated, with the gate on or off', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  const off = await blip(home, sock, ['send', 'a.txt', '--to', 'pixel 8']);
+  enableGate(home, PASSWORD, { failures: 3, lockedUntil: Date.now() + 3600e3 });   // even a locked gate leaves them alone
+  const on = await blip(home, sock, ['send', 'a.txt', '--to', 'Pixel 8'], { BLIP_PASSWORD: 'x' }, { input: '' });
+  const theirs = await blip(home, sock, ['send', 'a.txt', '--to', 'Casey Example']);
+  const devices = await blip(home, sock, ['devices']);
+  done();
+  assert.equal(off.code, 0, off.err); assert.equal(on.code, 0, on.err);
+  assert.equal(theirs.code, 1); assert.match(theirs.err, /no such device "Casey Example" among your own devices/);
+  assert.equal(devices.out, 'server (this device)\tdev-here\nPixel 8\tdev-phone\n');
+  assert.deepEqual(st.events.filter((e) => e.name !== 'TransferAddContentRequested').map((e) => peerOf(e.ev)[1]), ['dev-phone', 'dev-phone', 'dev-phone', 'dev-phone']);
+});
+
+test('a damaged gate file is not read as off, and a hash is all it holds', async () => {
+  const { st, home, sock, done } = await contactSetup();
+  enableGate(home);
+  const text = readFileSync(gateFile(home), 'utf8'), mode = statSync(gateFile(home)).mode & 0o777;
+  const results = [];
+  for (const bad of ['{', '{"v":1}', text.replace('"v":1', '"v":2'), text.replace(/"N":32768/, '"N":4'), text.replace(/"failures":0/, '"failures":-1')]) {
+    writeFileSync(gateFile(home), bad);
+    results.push(await sendTo(home, sock, 'casey@example.com', ['--password-file', passwordFile(home)]));
+  }
+  const status = await blip(home, sock, ['config']);
+  const off = await blip(home, sock, ['config', 'allow-others', 'off']);
+  const gone = !existsSync(gateFile(home));
+  done();
+  assert.equal(mode, 0o600);
+  assert.doesNotMatch(text, new RegExp(PASSWORD));
+  assert.deepEqual(Object.keys(JSON.parse(text)), ['v', 'scrypt', 'salt', 'hash', 'failures', 'lockedUntil']);
+  for (const r of results) { assert.equal(r.code, 5); assert.match(r.err, /damaged/); }
+  assert.match(status.out, /off \(.*damaged\)/);
+  assert.equal(off.code, 0); assert.ok(gone);
+  assert.equal(st.events.length, 0);
+});
+
+test('contacts are not read from a list that has not synced, or from state that looks wrong', async () => {
+  const { st, home, sock, done } = await contactSetup([ME, CASEY], { synced: false });
+  enableGate(home);
+  const file = passwordFile(home);
+  const unsynced = await sendTo(home, sock, 'casey@example.com', ['--password-file', file], { BLIP_TIMEOUT_S: '1' });
+  st.synced = true; st.users = [ME, { ...CASEY, id8: 'someone-else' }];
+  const odd = await blip(home, sock, ['contacts']);
+  done();
+  assert.equal(unsynced.code, 1); assert.match(unsynced.err, /not finished syncing your contacts/);
+  assert.equal(odd.code, 1); assert.match(odd.err, /can't read your contacts/);
+  assert.equal(st.events.length, 0);
+});
+
+test('on a terminal: set the password, send with the prompt, hidden', { skip: !HAS_PTY && 'needs python3 with pty' }, async () => {
+  const { st, home, sock, done } = await contactSetup();
+  const short = await onTerminal(home, sock, ['config', 'allow-others'], ['short']);
+  const differ = await onTerminal(home, sock, ['config', 'allow-others'], [PASSWORD, `${PASSWORD}x`]);
+  const none = existsSync(gateFile(home));
+  const set = await onTerminal(home, sock, ['config', 'allow-others'], [PASSWORD, PASSWORD]);
+  const gate = readFileSync(gateFile(home), 'utf8');
+  const status = await blip(home, sock, ['config']);
+  const resend = await onTerminal(home, sock, ['config', 'allow-others'], ['wrong wrong wrong']);   // changing it takes the current one
+  const wrongAnswer = await onTerminal(home, sock, ['send', 'a.txt', '--to-contact', 'casey@example.com'], ['nope nope nope']);
+  const noEvents = st.events.length;
+  const sent = await onTerminal(home, sock, ['send', 'a.txt', '--to-contact', 'casey@example.com'], [PASSWORD]);
+  const changed = await onTerminal(home, sock, ['config', 'allow-others'], [PASSWORD, 'another long phrase', 'another long phrase']);
+  const again = await onTerminal(home, sock, ['send', 'a.txt', '--to-contact', 'casey@example.com'], ['another long phrase']);
+  done();
+  assert.equal(short.code, 1); assert.match(short.out, /at least 10 characters/);
+  assert.equal(differ.code, 1); assert.match(differ.out, /two passwords differ/);
+  assert.equal(none, false);
+  assert.equal(set.code, 0, set.out); assert.match(set.out, /sending to contacts is on\. Only a hash of the password is stored/);
+  assert.doesNotMatch(gate, new RegExp(PASSWORD)); assert.match(gate, /"scrypt":\{"N":32768,"r":8,"p":1,"keylen":32\}/);
+  assert.match(status.out, /sending to contacts is on/);
+  assert.equal(resend.code, 5); assert.match(resend.out, /wrong password/);
+  assert.equal(wrongAnswer.code, 5); assert.equal(noEvents, 0);
+  assert.equal(sent.code, 0, sent.out); assert.match(sent.out, /sending to Casey Example <casey@example\.com>/);
+  for (const r of [set, sent, wrongAnswer, changed]) assert.doesNotMatch(r.out, new RegExp(`${PASSWORD}|nope nope|another long phrase`));   // typed, not echoed
+  assert.equal(changed.code, 0, changed.out);
+  assert.equal(again.code, 0, again.out);
+  assert.equal(st.events.length, 6);
 });
