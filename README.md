@@ -1,6 +1,6 @@
 # CLI for Blip
 
-An unofficial command line tool that works with [Blip](https://blip.net). Send files and folders to your own Blip devices from the terminal, on Linux or macOS without opening the desktop app.
+An unofficial command line tool that works with [Blip](https://blip.net). Send files and folders to your own Blip devices from the terminal, on Linux or macOS without opening the desktop app. Sending to other people's devices (your accepted contacts) is there too, but off until you turn it on and then needs your password for every send. See [Send to contacts](#send-to-contacts).
 
 CLI for Blip is an independent project. It is not affiliated with, endorsed by, or sponsored by Blip Studio Inc. Blip is a trademark of Blip Studio Inc., and its name appears here only to say what this tool works with.
 
@@ -28,6 +28,8 @@ The installer downloads the official archive and verifies its pinned SHA-256 che
 ## Use with an agent
 
 Install the reusable [cli-for-blip-skill](https://github.com/SahilUX/cli-for-blip-skill#readme) to let an agent send files with this CLI. Its README includes installation instructions for agent skill directories.
+
+An agent can send to your own devices freely. It can't send to other people unless you turned that on, and then only with a password you give it for that one send. See [Send to contacts](#send-to-contacts) for what that protects and what it doesn't.
 
 The skill provides instructions only. It requires this CLI, Node.js 22 or newer, the native Blip engine installed by this repository, an account signed in on the sending machine, and Blip on the receiving device. Installing the skill does not install or authenticate any of those prerequisites.
 
@@ -98,8 +100,9 @@ The install, config, cache, and macOS profile paths still use the project's earl
 | Session and device data | `~/.local/share/net.blip.Blip` | `~/Library/Application Support/blip-cli/engine` |
 | Log, PID, start lock, temporary files | `~/.cache/blip-cli` | `~/Library/Caches/blip-cli` |
 | Remembered device | `~/.config/blip-cli/config.json` | `~/Library/Application Support/blip-cli/config.json` |
+| Send-to-contacts switch, password hash and lockout | `~/.config/blip-cli/contacts-gate.json` | `~/Library/Application Support/blip-cli/contacts-gate.json` |
 
-An absolute `XDG_CONFIG_HOME` overrides the remembered-device directory on either platform. `BLIP_APP`, `BLIP_LIB`, and `BLIP_SOCK` override the host, library, and socket paths. The socket's directory is also the engine's cache directory.
+An absolute `XDG_CONFIG_HOME` overrides the config directory (remembered device and send-to-contacts switch) on either platform. `BLIP_APP`, `BLIP_LIB`, and `BLIP_SOCK` override the host, library, and socket paths. The socket's directory is also the engine's cache directory.
 
 The Mac CLI has its own profile. The CLI does not read or migrate the desktop app's credential files in its protected Group Container, and does not stop that app. Run `blip login --name "Mac CLI"` to register a separate device. Keep the desktop app if you want its GUI as well. Unlike the desktop app's Group Container, the CLI profile is protected only by Unix permissions (mode 700), like the Linux profile.
 
@@ -234,7 +237,7 @@ The device is picked in this order: `--to` (or `-t`), then `BLIP_TO`, then the r
 A few rules about the device:
 
 - Give its name or its id from `blip devices`. The name must match exactly, ignoring case. Quote it when it contains spaces.
-- Only devices on your own account are considered, so a typo can't send anything to another person. If `blip` can't tell which devices are yours, it refuses to send.
+- Only devices on your own account are considered, so a typo can't send anything to another person. If `blip` can't tell which devices are yours, it refuses to send. Other people's devices have their own flag, `--to-contact`, which is off by default: see [Send to contacts](#send-to-contacts).
 - The device you are running on is skipped.
 
 `send` checks its paths before it starts Blip:
@@ -248,6 +251,72 @@ A few rules about the device:
 The receiving device needs Blip open (phones) or awake (computers).
 
 Stopping `send` early doesn't cancel the transfer. If you press Ctrl-C, `send` gives up waiting, or Blip stops answering after the transfer was created, the background app keeps the transfer and may still deliver it. `send` says so and prints the transfer id. To stop the transfer, decline or cancel it on the receiving device.
+
+## Send to contacts
+
+`blip send --to-contact` sends to a device of someone on your Blip contact list. It is **off by default**: a fresh install sends only to your own devices, exactly as described above, and every `--to` send stays as free as before. Turning contacts on is a deliberate step that you take yourself, at a terminal, and it sets a password that every later send to another person needs.
+
+Sending to a contact is **unproven against the real engine.** `blip` builds the same three events it builds for your own devices, with the contact's user id and device id, and that is tested against a fake Blip only. How Blip's server treats a send to someone else, and whether the other person's app shows or accepts it, has not been tried, because it can't be tried without sending something to a real person. Reading the contact list has been run read-only against a real account. Which users count as accepted contacts is inferred from one account's state (see [For Nerds](#for-nerds)).
+
+```sh
+blip config allow-others                 # turn it on: asks for a new password twice, at a terminal only
+blip contacts                            # name, email, device id and device kind, one line per device
+blip send report.pdf --to-contact casey@example.com
+blip send report.pdf --to-contact "Casey Example" --contact-device <device-id>
+blip config                              # shows whether it is on, off or locked
+blip config allow-others off             # turn it off again (needs no password) and forget the hash
+```
+
+With it off, `--to-contact` and `contacts` exit with code 5 and say how to turn it on. `blip` can send to contacts you already have, but it can't add or remove contacts: Blip's engine has no events for that.
+
+### Choosing the person
+
+`--to-contact` takes a contact's exact name or email, ignoring case. It never guesses: a part of a name, a name that two contacts share, a stranger Blip lists but who is not an accepted contact, one of your own devices, and a name that isn't there all fail with a message and exit code 1, before anyone is asked for a password. For a name two contacts share, give the email. `--to` and `--to-contact` can't be combined, and a contact is never remembered as your default device.
+
+Other people's devices have no names, only an id and a kind number, whose meaning isn't known (your own login uses 5 for a desktop). A contact with one device is sent to that one. A contact with more than one needs `--contact-device <id>`, with an id from `blip contacts`; `blip` lists them in the error rather than pick one.
+
+Before it asks for the password, `send` prints who the files go to and which files, so whoever types the password sees what they approve:
+
+```
+sending to Casey Example <casey@example.com>, device <device-id> (kind 4):
+  /home/you/report.pdf
+password:
+```
+
+There is no yes/no question after that and no flag to skip anything: the password is the confirmation.
+
+### The password
+
+Every send to someone else's device needs the password, and `blip` reads it from exactly two places:
+
+1. a **hidden prompt** on a real terminal (no echo), or
+2. `--password-file <path>`: a regular file you own, with the password on one line.
+
+It is never read from a flag, an environment variable or stdin, because an agent can fill in all three on its own. `--password` is refused with exit code 2. `--password-file /dev/stdin`, `/proc/self/fd/0`, a pipe, a link to one, and anything else under `/dev`, `/proc` or `/sys` (except plain files in `/dev/shm`) are refused too. With no terminal and no file, `send` exits with code 5.
+
+- Setting it (`blip config allow-others`) works only at a terminal prompt, never from a file, and it asks twice. At least 10 characters, so use a passphrase. Changing it asks for the current one first.
+- `blip` stores a scrypt hash with a random salt in `contacts-gate.json` (mode 600), never the password. Checks use a constant-time comparison.
+- Three wrong tries lock sending to contacts for 15 minutes, doubling with each further wrong try up to 24 hours. While locked, even the right password is refused and `contacts` is closed too. Every try is counted before it is checked, and one check runs at a time, so killing a try or running many in parallel doesn't buy extra guesses. To clear a lock early, turn it off and on again with `blip config allow-others off` and then `blip config allow-others`.
+- A password file pays for one send. `blip` remembers which file (by its identity and times, not its contents) was accepted and refuses the same file for a second send, so an agent that kept the path can't just reuse it. A new file, even at the same path, is a new answer.
+- A `contacts-gate.json` that is missing keeps it off. One that is damaged keeps it off and says so; it never counts as on or as reset.
+
+### For agents
+
+An agent never turns this on, picks the password or keeps it. To send to a contact, the agent asks the person for the password **each time**, and uses only the route below. In T3 that is `request_secret` with `delivery: "file"`, then the returned file goes to `--password-file`:
+
+```sh
+blip send report.pdf --to-contact casey@example.com --password-file "$FILE"
+```
+
+If `blip` says the feature is off, locked, or the password is wrong, the agent stops and tells the person. It doesn't try another route: not `--password`, not an environment variable, not stdin, not a file it wrote itself, not the config file, not Blip's socket. Exit code 5 always means "ask the person".
+
+### What this does and doesn't protect
+
+It stops an agent that sticks to `blip` from sending to other people on its own initiative: it can't switch contacts on, can't choose the password, can't type it into a flag, an environment variable or stdin, and can't reuse an old file. It is **not** a lock against code that runs as you:
+
+- Anything running under your Unix account can edit `contacts-gate.json` (reset the lockout, swap in its own hash), open a terminal of its own, or talk to the engine's socket directly, which is what `blip` itself does. None of that needs the password.
+- **A password file can be read back.** Tested on December 4, 2026 with T3's `request_secret` (`delivery: "file"`), using a dummy value the agent supplied rather than one typed into the card: the file was mode 600 in the user's own T3 data folder, the same Unix user as the agent's shell, it was still there after a command had used it, and `cat` printed its content straight into the agent's output. So an agent that decides to read the password can, and can use it again later. `blip`'s one-send-per-file rule catches a lazy agent, not one that copies the password. If you need a gate that survives a determined agent, use a hidden prompt you type yourself and don't hand agents a password file, or approve sends through something the agent's account can't read.
+- The password hash sits in a file the agent can read, so a short password could be guessed offline. Scrypt slows that down but doesn't stop it. Use a long passphrase.
 
 ## Receive files
 
@@ -290,10 +359,11 @@ Control characters in names, ids, and error texts from Blip are printed as `\uXX
 | Code | Meaning |
 |---|---|
 | 0 | Success. For `send`, the transfer completed |
-| 1 | Error: not signed in, a failed or cancelled transfer, an unknown or ambiguous device, an unknown transfer id, an `accept` or `decline` that Blip did not act on, a missing or refused path, Blip not running (`status`), or Blip failed to start or stop |
-| 2 | Wrong usage, such as `send` with no path, an empty path, no device to send to, or an invalid `BLIP_TIMEOUT_S`, `decline` with no id, or an unknown `auto-accept` value |
+| 1 | Error: not signed in, a failed or cancelled transfer, an unknown or ambiguous device, an unknown transfer id, an `accept` or `decline` that Blip did not act on, an unknown or ambiguous contact, a missing or refused path, Blip not running (`status`), or Blip failed to start or stop |
+| 2 | Wrong usage, such as `send` with no path, an empty path, no device to send to, or an invalid `BLIP_TIMEOUT_S`, `decline` with no id, an unknown `auto-accept` value, or `--to` together with `--to-contact` |
 | 3 | `send` gave up waiting, or lost contact with Blip after creating the transfer. The transfer stays queued in Blip. Also `logout` when Blip did not sign out in time or stopped answering |
 | 4 | `logout` signed out on this machine, but Blip did not confirm removing the device from your account. See [Sign in](#sign-in) |
+| 5 | Sending to other people is refused: not turned on, locked, no password given, or a wrong one (also a password file that was used before). Ask the person; see [Send to contacts](#send-to-contacts) |
 | 130, 143 | `send` was interrupted (Ctrl-C) or terminated, and the transfer stays queued in Blip. `login` also exits with 130 on Ctrl-C |
 
 | Variable | Default | Effect |
@@ -447,6 +517,8 @@ DRPC frames look like this: `control byte | varint stream | varint message | var
 Signing in is two events: `event.SendRegistrationCodeRequested{email, device_name}`, then `event.RegistrationRequested{code, device_dedupe_id, device_name, device_kind}`. `Registration.status` goes 0 NotStarted, 1 SendingCode, 2 CodeSent, 3 Registering, and errors land in `Registration.error` (tag 999). The dedupe id is the first 36 characters of `hardwareinfo/device-dedupe-id.txt` in the session data directory (see [Platform paths](#platform-paths)), so signing in again replaces this device instead of adding one. On Linux it is the file the desktop app uses too; on macOS it belongs to the separate CLI profile. If the file doesn't exist yet, `blip login` creates it with a new random UUID. If it doesn't start with a UUID, `login` stops and names the file. Signing out is `event.RemoveDeviceThenLogout{}`. The engine sends one `DELETE /devices/<id>` for its own device. A failure only logs `removing device` and an error. After a success it logs an `InsertAnalyticsEvent` named `DeviceRemove` with the device id. Either way it then signs out, so `logout` looks for that success line in the log.
 
 Receiving: `event.TransferAcceptanceRequested{transfer_id, save_path}` (the path is optional), `event.TransferDeclineRequested{transfer_id}`, `event.TransferSetAutoAccept{auto_accept}` and `event.TransferSetCustomDefaultSavePath{path}`. `State.config` (tag 100) holds `auto_accept_disabled` (tag 2) and `custom_default_save_path` (tag 4); with no custom path the engine saves to `~/Downloads`. A transfer's saved location is tag 501. A signed-out engine logs these events but did not report the change in `State.config`, and a signed-in engine hasn't been checked, so `folder <path>` and `auto-accept on|off` require a sign-in and fail with a timeout if Blip never reports the change.
+
+Contacts: the same `State.users` map lists accepted contacts next to you. A user has `email` (tag 1), `display_name` (2), `devices` (7), `id` (8, the same as the map key), a flag at tag 9, and `is_self` (10). `blip` reads tag 9 = 1 as "accepted contact" and checks that the user isn't you. That is inferred, not confirmed from Blip's code: on the one account it was checked on, the users carrying the flag were exactly the users other than you who have devices listed, and no other user had it. A contact's device has `id` (1) and a kind number (2) and no name. If a flagged user has no email, or its id differs from its key, `blip` stops with `can't read your contacts` rather than guess.
 
 Sending is three events: `event.TransferCreateRequested{transfer_id, peer_id}`, `event.TransferAddContentRequested{transfer_id, locations[]}` and `event.TransferInviteRequested{transfer_id, peer_id}`, where `blip.PeerId{user_id, device_id}`. Transfer status (tag 800): 1 Created, 2 InviteRequested, 3 Invited, 4 Pending, 5 Active, 6 Paused, 7 ResumeRequested, 8 Completed, 9 Cancelled.
 

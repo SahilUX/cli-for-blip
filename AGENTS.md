@@ -43,6 +43,18 @@ the official archive, verifying its SHA-256 checksum. No GUI app is installed.
   A test login as described above covers the success case.
 - When you change a message, exit code or default in `blip.mjs`, update the
   matching text in `README.md`.
+- Sending to other people's devices (`--to-contact`, `blip contacts`) is off by
+  default and gated by a password (`contacts-gate.json`, a scrypt hash, with
+  lockout). Keep the gate closed to anything an agent can fill in: the password
+  comes only from a hidden prompt on a terminal or from `--password-file`, never
+  from a flag, an environment variable or stdin, and turning the feature on is
+  terminal-only. A new way to supply it needs a test in `test/cli.test.mjs`
+  proving the old routes still fail. Exit code 5 means "ask the person".
+  Own-device sends (`--to`) stay ungated. The terminal tests drive `blip` through
+  a pty with python3 and skip themselves without it. Test names, emails and ids
+  are made up; the repo is public, so never put a real contact in a test or doc.
+- Sending to a contact is unproven against the real engine until a test
+  recipient is named. The README says so; remove that only after a real send.
 
 Never print raw `GetState` output or read Blip's `state.dat` while testing:
 both hold the signed-in account's session credentials.
