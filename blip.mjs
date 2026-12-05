@@ -44,7 +44,8 @@ const USAGE = `usage: blip <command>
   folder [path]                          show or set the folder incoming files are saved to
   auto-accept [on|off]                   show or set saving your own devices' transfers without asking
   send <path>... --to-contact <name|email> [--contact-device <id>] [--password-file <file>]
-                                         send to an accepted contact (off until: blip config allow-others)
+                                         send to an accepted contact's devices, or one with --contact-device
+                                         (off until: blip config allow-others)
   contacts                               list accepted contacts and their devices
   config [allow-others [on|off]]         show or change whether sending to contacts is allowed
   devices                                list your own devices
@@ -694,19 +695,19 @@ if (cmd === 'start') {
     if (found.length > 1) die(`"${safe(flag['to-contact'])}" matches ${found.length} contacts (${found.map(who).join(', ')}). Give the email of the one you mean`);
     const [contact] = found;
     if (!contact.devices.length) die(`${who(contact)} has no devices to send to`);
-    let device = contact.devices[0];
+    // No --contact-device: send to the person with an empty device id, and Blip notifies all their devices (proven against the
+    // real engine, with a contact who has two). --contact-device <id> pins one device instead.
+    let device = null;
     if (flag['contact-device'] !== undefined) {
       device = contact.devices.find((d) => d.deviceId === flag['contact-device']);
       if (!device) die(`${who(contact)} has no device "${safe(flag['contact-device'])}" (see: blip contacts)`);
-    } else if (contact.devices.length > 1) {
-      die(`${who(contact)} has ${contact.devices.length} devices and blip can't tell which you mean. Pass --contact-device <id> with one of: ${contact.devices.map((d) => `${safe(d.deviceId)} (kind ${d.kind})`).join(', ')}`);
     }
     // Name the person and the files before asking for the password, so the person typing it sees what they are approving.
-    console.error(`sending to ${who(contact)}, device ${safe(device.deviceId)} (kind ${device.kind}):`);
+    console.error(`sending to ${who(contact)}, ${device ? `device ${safe(device.deviceId)} (kind ${device.kind}) only` : 'all their devices'}:`);
     for (const p of abs.slice(0, 10)) console.error(`  ${safe(p)}`);
     if (abs.length > 10) console.error(`  and ${abs.length - 10} more`);
     await checkPassword(await askPassword('password: '));
-    peer = { userId: contact.userId, deviceId: device.deviceId }; label = contact.name || contact.email;
+    peer = { userId: contact.userId, deviceId: device ? device.deviceId : '' }; label = contact.name || contact.email;
   } else {
     const others = devices.filter((d) => !d.isThis);
     const remembered = typeof config().to === 'string' ? config().to : '';

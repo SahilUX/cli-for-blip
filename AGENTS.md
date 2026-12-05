@@ -53,8 +53,10 @@ the official archive, verifying its SHA-256 checksum. No GUI app is installed.
   Own-device sends (`--to`) stay ungated. The terminal tests drive `blip` through
   a pty with python3 and skip themselves without it. Test names, emails and ids
   are made up; the repo is public, so never put a real contact in a test or doc.
-- Sending to a contact is unproven against the real engine until a test
-  recipient is named. The README says so; remove that only after a real send.
+- `send --to-contact` without `--contact-device` sends to the person: a PeerId with
+  the contact's user id and an empty device id, whatever the number of devices
+  (proven by one real send). `--contact-device <id>` pins one device and is
+  tested against the fake only. The README says so; keep it in step.
 
 Never print raw `GetState` output or read Blip's `state.dat` while testing:
 both hold the signed-in account's session credentials.

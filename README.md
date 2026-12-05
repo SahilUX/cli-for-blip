@@ -254,15 +254,15 @@ Stopping `send` early doesn't cancel the transfer. If you press Ctrl-C, `send` g
 
 ## Send to contacts
 
-`blip send --to-contact` sends to a device of someone on your Blip contact list. It is **off by default**: a fresh install sends only to your own devices, exactly as described above, and every `--to` send stays as free as before. Turning contacts on is a deliberate step that you take yourself, at a terminal, and it sets a password that every later send to another person needs.
+`blip send --to-contact` sends to someone on your Blip contact list. Blip tells all their devices and they accept on whichever one they like. It is **off by default**: a fresh install sends only to your own devices, exactly as described above, and every `--to` send stays as free as before. Turning contacts on is a deliberate step that you take yourself, at a terminal, and it sets a password that every later send to another person needs.
 
-Sending to a contact is **unproven against the real engine.** `blip` builds the same three events it builds for your own devices, with the contact's user id and device id, and that is tested against a fake Blip only. How Blip's server treats a send to someone else, and whether the other person's app shows or accepts it, has not been tried, because it can't be tried without sending something to a real person. Reading the contact list has been run read-only against a real account. Which users count as accepted contacts is inferred from one account's state (see [For Nerds](#for-nerds)).
+Sending to a contact is **proven once against the real engine**: a send to a contact with two devices, with the contact's user id and an empty device id, went Created, Invited, Active, Completed and exited 0. That is the form `blip` uses when you don't pass `--contact-device`. Pinning one device with `--contact-device` is tested against a fake Blip only. Which users count as accepted contacts is inferred from one account's state (see [For Nerds](#for-nerds)).
 
 ```sh
 blip config allow-others                 # turn it on: asks for a new password twice, at a terminal only
 blip contacts                            # name, email, device id and device kind, one line per device
-blip send report.pdf --to-contact casey@example.com
-blip send report.pdf --to-contact "Casey Example" --contact-device <device-id>
+blip send report.pdf --to-contact casey@example.com                                  # all of Casey's devices
+blip send report.pdf --to-contact "Casey Example" --contact-device <device-id>   # optional: one device only
 blip config                              # shows whether it is on, off or locked
 blip config allow-others off             # turn it off again (needs no password) and forget the hash
 ```
@@ -273,12 +273,12 @@ With it off, `--to-contact` and `contacts` exit with code 5 and say how to turn 
 
 `--to-contact` takes a contact's exact name or email, ignoring case. It never guesses: a part of a name, a name that two contacts share, a stranger Blip lists but who is not an accepted contact, one of your own devices, and a name that isn't there all fail with a message and exit code 1, before anyone is asked for a password. For a name two contacts share, give the email. `--to` and `--to-contact` can't be combined, and a contact is never remembered as your default device.
 
-Other people's devices have no names, only an id and a kind number, whose meaning isn't known (your own login uses 5 for a desktop). A contact with one device is sent to that one. A contact with more than one needs `--contact-device <id>`, with an id from `blip contacts`; `blip` lists them in the error rather than pick one.
+You don't choose a device. Without `--contact-device`, `blip` sends to the person (their user id and an empty device id), however many devices they have. Blip notifies all of them, and they accept on whichever one they like. `--contact-device <id>`, with an id from `blip contacts`, is an optional override that pins one device. Other people's devices have no names, only an id and a kind number, whose meaning isn't known (your own login uses 5 for a desktop).
 
-Before it asks for the password, `send` prints who the files go to and which files, so whoever types the password sees what they approve:
+Before it asks for the password, `send` prints who the files go to and which files, so whoever types the password sees what they approve. With `--contact-device` the first line names that device instead: `sending to Casey Example <casey@example.com>, device <device-id> (kind 4) only:`.
 
 ```
-sending to Casey Example <casey@example.com>, device <device-id> (kind 4):
+sending to Casey Example <casey@example.com>, all their devices:
   /home/you/report.pdf
 password:
 ```
@@ -520,7 +520,7 @@ Receiving: `event.TransferAcceptanceRequested{transfer_id, save_path}` (the path
 
 Contacts: the same `State.users` map lists accepted contacts next to you. A user has `email` (tag 1), `display_name` (2), `devices` (7), `id` (8, the same as the map key), a flag at tag 9, and `is_self` (10). `blip` reads tag 9 = 1 as "accepted contact" and checks that the user isn't you. That is inferred, not confirmed from Blip's code: on the one account it was checked on, the users carrying the flag were exactly the users other than you who have devices listed, and no other user had it. A contact's device has `id` (1) and a kind number (2) and no name. If a flagged user has no email, or its id differs from its key, `blip` stops with `can't read your contacts` rather than guess.
 
-Sending is three events: `event.TransferCreateRequested{transfer_id, peer_id}`, `event.TransferAddContentRequested{transfer_id, locations[]}` and `event.TransferInviteRequested{transfer_id, peer_id}`, where `blip.PeerId{user_id, device_id}`. Transfer status (tag 800): 1 Created, 2 InviteRequested, 3 Invited, 4 Pending, 5 Active, 6 Paused, 7 ResumeRequested, 8 Completed, 9 Cancelled.
+Sending is three events: `event.TransferCreateRequested{transfer_id, peer_id}`, `event.TransferAddContentRequested{transfer_id, locations[]}` and `event.TransferInviteRequested{transfer_id, peer_id}`, where `blip.PeerId{user_id, device_id}`. With an empty `device_id` the engine sends to the person and Blip notifies all their devices; `send --to-contact` uses that unless you pin a device. Transfer status (tag 800): 1 Created, 2 InviteRequested, 3 Invited, 4 Pending, 5 Active, 6 Paused, 7 ResumeRequested, 8 Completed, 9 Cancelled.
 
 The method names and field numbers come from the Wire-generated protobuf classes in the Blip 1.2.6 Linux app (`rpc.DispatchRequest`, `net.blip.libblip.event.*` and `net.blip.libblip.frontend.{State,Registration,Auth,Transfer,Users}`). See [LEGAL.md](LEGAL.md) for what that review covered and what it didn't settle.
 
