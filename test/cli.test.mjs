@@ -35,7 +35,7 @@ function encodeState(st) {
   parts.push(ld(500, Buffer.concat(users)));
   if (st.synced ?? true) parts.push(ld(400, vi(3, 1)));          // Messaging.initial_sync_complete
   if (st.config) parts.push(ld(100, Buffer.concat([vi(2, st.config.autoAcceptDisabled ? 1 : 0), ...(st.config.folder ? [s(4, st.config.folder)] : [])])));
-  for (const t of st.transfers) parts.push(ld(600, Buffer.concat([s(1, t.id), ld(2, Buffer.concat([vi(700, t.direction ?? 2), vi(800, t.status), ...(t.saved ? [s(501, t.saved)] : []), ...(t.err ? [ld(600, s(2, t.err))] : [])]))])));
+  for (const t of st.transfers) parts.push(ld(600, Buffer.concat([s(1, t.id), ld(2, Buffer.concat([vi(700, t.direction ?? 2), vi(800, t.status), ...(t.saved ? [s(501, t.saved)] : []), ...(t.err ? [ld(600, s(2, t.err))] : []), ...(t.more ?? [])]))])));   // more: further fields, already encoded
   return ld(2, Buffer.concat(parts));
 }
 
@@ -75,6 +75,8 @@ async function fakeBlip(dir, st, { garbage = false } = {}) {
         return c.write(Buffer.concat([frame(2, 1, Buffer.alloc(0)), frame(6, 2, Buffer.alloc(0))]));
       }
       st.reads = (st.reads ?? 0) + 1;
+      const step = st.transfers.length && st.steps?.shift();                                  // st.steps: what each read after the send changes in the transfer
+      if (step) Object.assign(st.transfers.at(-1), step);
       if (st.syncAfter && st.reads >= st.syncAfter) { st.users = st.later; st.synced = true; }
       if (st.syncAt !== undefined && Date.now() >= st.syncAt) { st.users = st.later; st.synced = true; }
       if (st.failing) return c.write(frame(3, 2, Buffer.concat([Buffer.alloc(8), Buffer.from('boom')])));
@@ -792,8 +794,8 @@ while True:
 _, status = os.waitpid(pid, 0)
 print(json.dumps({'code': os.waitstatus_to_exitcode(status), 'out': base64.b64encode(out).decode()}))
 `;
-function onTerminal(home, sock, args, answers) {                       // async: the fake Blip lives in this process and has to keep answering
-  const env = { PATH: process.env.PATH, HOME: home, BLIP_SOCK: sock, BLIP_APP: join(home, 'no-app') };
+function onTerminal(home, sock, args, answers, extraEnv = {}) {                       // async: the fake Blip lives in this process and has to keep answering
+  const env = { PATH: process.env.PATH, HOME: home, BLIP_SOCK: sock, BLIP_APP: join(home, 'no-app'), ...extraEnv };
   return new Promise((resolve, reject) => {
     const p = spawn('python3', ['-I', '-c', PTY, JSON.stringify({ argv: [process.execPath, CLI, ...args], env, cwd: home, answers })], { stdio: ['ignore', 'pipe', 'inherit'] });
     let text = ''; p.stdout.on('data', (d) => (text += d)); p.on('error', reject);
@@ -1097,4 +1099,71 @@ test('on a terminal: set the password, send with the prompt, hidden', { skip: !H
   assert.equal(changed.code, 0, changed.out);
   assert.equal(again.code, 0, again.out);
   assert.equal(st.events.length, 6);
+});
+
+// ---- Progress of a send ----
+const FILE = 1, FOLDER_STUB = 4;                                         // AnyItem's fields
+const ITEMS = ld(400, Buffer.concat([[FILE, 10_000_000], [FOLDER_STUB, 20_000_000]].map(([kind, bytes], i) => ld(1, Buffer.concat([s(1, `item-${i}`), ld(2, ld(kind, vi(1, bytes)))])))));
+const progress = (bytes) => vi(1100, bytes);
+const progressSteps = () => [{ status: 5, more: [ITEMS] }, { more: [ITEMS, progress(12_600_000)] }, { more: [ITEMS, progress(30_000_400)] }, { status: 8 }];
+
+test('send shows its progress on a terminal and clears it before each line', { skip: !HAS_PTY && 'needs python3 with pty' }, async () => {
+  const st = { email: 'me@example.com', users: [ME], newStatus: 3, steps: progressSteps() };
+  const { home, sock, done } = await setup(st);
+  writeFileSync(join(home, 'a.txt'), 'hi');
+  const r = await onTerminal(home, sock, ['send', 'a.txt'], []);
+  done();
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Active\n0% {2}0 B of 30\.0 MB\r\x1b\[K42% {2}12\.6 MB of 30\.0 MB\r\x1b\[K99% {2}30\.0 MB of 30\.0 MB\r\x1b\[KCompleted\n$/);
+});
+
+test('a terminal that closes during a send does not change its exit code', { skip: !HAS_PTY && 'needs python3 with pty' }, async () => {
+  const st = { email: 'me@example.com', users: [ME], newStatus: 5, steps: progressSteps() };
+  const { home, sock, done } = await setup(st);
+  writeFileSync(join(home, 'a.txt'), 'hi');
+  // Runs send in its own session with stderr on a pty, and closes the other end once it says Active.
+  const closing = `
+import os, pty, subprocess, sys
+m, s = pty.openpty()
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=s, start_new_session=True)
+os.close(s); out = b''
+while b'Active' not in out: out += os.read(m, 4096)
+os.close(m); print(p.wait())`;
+  const code = await new Promise((resolve) => {
+    const p = spawn('python3', ['-I', '-c', closing, process.execPath, CLI, 'send', 'a.txt'], { env: { PATH: process.env.PATH, HOME: home, BLIP_SOCK: sock, TERM: 'xterm' }, cwd: home, stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = ''; p.stdout.on('data', (d) => (out += d)); p.on('close', () => resolve(out.trim()));
+  });
+  done();
+  assert.equal(code, '0');
+});
+
+test('a dumb terminal gets the state lines only', { skip: !HAS_PTY && 'needs python3 with pty' }, async () => {
+  const st = { email: 'me@example.com', users: [ME], newStatus: 3, steps: progressSteps() };
+  const { home, sock, done } = await setup(st);
+  writeFileSync(join(home, 'a.txt'), 'hi');
+  const r = await onTerminal(home, sock, ['send', 'a.txt'], [], { TERM: 'dumb' });
+  done();
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Pixel 8\nActive\nCompleted\n$/);
+});
+
+test('an error on a terminal does not land on the progress line', { skip: !HAS_PTY && 'needs python3 with pty' }, async () => {
+  const st = { email: 'me@example.com', users: [ME], newStatus: 5, steps: [{ more: [progress(1500)] }, { status: 9 }] };
+  const { home, sock, done } = await setup(st);
+  writeFileSync(join(home, 'a.txt'), 'hi');
+  const r = await onTerminal(home, sock, ['send', 'a.txt'], []);
+  done();
+  assert.equal(r.code, 1);
+  assert.match(r.out, /Active\n1\.5 kB\r\x1b\[KCancelled\ntransfer .* was cancelled/);          // no sizes from Blip: bytes only
+});
+
+test('send prints no progress and no control characters when stderr is not a terminal', async () => {
+  const st = { email: 'me@example.com', users: [ME], newStatus: 3, steps: progressSteps() };
+  const { home, sock, done } = await setup(st);
+  writeFileSync(join(home, 'a.txt'), 'hi');
+  const r = await blip(home, sock, ['send', 'a.txt']);
+  done();
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /^(created .*\n)?transfer \S+ -> Pixel 8\nActive\nCompleted\n$/);
+  assert.equal(r.out, '');
 });
