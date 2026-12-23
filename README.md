@@ -541,3 +541,5 @@ Copyright 2026 Sahil Saleem. This repository's code and documentation are availa
 [Blip](https://blip.net/) is proprietary software provided by Blip Studio Inc. Blip's software, trademarks, and content belong to Blip Studio Inc. This CLI is an independent, unofficial project, with no affiliation with or endorsement by Blip Studio Inc. The MIT license does not license Blip's app, services, trademarks, or other proprietary material.
 
 Use of Blip remains subject to [Blip's terms of service](https://blip.net/terms-of-service), including its commercial licensing requirements and restrictions on trademark use. Attribution does not establish permission to use Blip's trademarks or legal clearance for reverse engineering or use of its undocumented RPC interface. See [LEGAL.md](LEGAL.md) for the source review and remaining uncertainty.
+
+[Support my work](https://pay.ziina.com/sahil) if this CLI is useful to you. The money goes to me, Sahil, for my work on this CLI, not to Blip or Blip Studio Inc.
