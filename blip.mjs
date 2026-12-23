@@ -9,7 +9,7 @@
 //   blip login [email]            sign in with the code Blip emails you
 //   blip logout                   sign out and remove this device from the account (exit 4: removal not confirmed)
 //   blip send <path>... [--to d]  send files/folders to one of your devices, wait for completion
-//   blip accept [id] [--dir d]    accept an incoming transfer (no id: every one that is waiting)
+//   blip accept [id] [--dir d]    accept an incoming transfer (no id: every one that is waiting), or resume a paused one by id
 //   blip decline <id>             decline an incoming transfer
 //   blip folder [path]            show or set where incoming files are saved
 //   blip auto-accept [on|off]     show or set whether transfers from your own devices are saved without asking
@@ -39,7 +39,7 @@ const USAGE = `usage: blip <command>
   login [email] [--name <device name>]   sign in with the code Blip emails you
   logout                                 sign out and remove this device from your account
   send <path>... [--to <device>]         send files or folders and wait until they arrive
-  accept [id] [--dir <folder>]           accept an incoming transfer (no id: all waiting ones)
+  accept [id] [--dir <folder>]           accept an incoming transfer (no id: all waiting ones), or resume a paused one
   decline <id>                           decline an incoming transfer
   folder [path]                          show or set the folder incoming files are saved to
   auto-accept [on|off]                   show or set saving your own devices' transfers without asking
@@ -141,6 +141,13 @@ function ownPid() {
   if (identity && identity.group === pid && identity.since === since) return Number(pid);
   rmSync(PIDFILE, { force: true });
   return 0;
+}
+// What the pid file says when nothing answers on the socket. `blip stop` removes the file, so a leftover one means the
+// app ended some other way. Only reads: ownPid() deletes a stale file, and status has to give the same answer twice.
+function pidFileState() {
+  let pid, since;
+  try { [pid, since] = readFileSync(PIDFILE, 'utf8').trim().split(' '); } catch { return 'none'; }
+  try { const identity = processIdentity(pid); return identity && identity.group === pid && identity.since === since ? 'alive' : 'gone'; } catch { return 'unknown'; }
 }
 // One starter at a time, so two commands run together don't launch two apps. A lock whose holder died is stale.
 async function lock() {
@@ -270,11 +277,36 @@ async function transfers() {
   return entries(await getState(), 600).map(({ key, val }) => {
     const t = fields(val); const g = (n) => t.find((f) => f.tag === n);
     const error = (n) => (g(n) ? str(fields(g(n).value).find((f) => f.tag === 2)) : '');  // 600 local error, 601 the other device's error
+    const has = (n, tag) => !!g(n) && fields(g(n).value).find((f) => f.tag === tag)?.value === 1;      // TransferErr: action_required 3, fatal 4
     const status = g(800)?.value ?? 0;
-    return { id: key, status: STATUS[status] ?? `status ${status}`, direction: g(700)?.value === 2 ? 'out' : 'in', err: error(600), remoteErr: error(601), saved: g(501) ? str(g(501)) : '' };
+    return { id: key, status: STATUS[status] ?? `status ${status}`, direction: g(700)?.value === 2 ? 'out' : 'in', err: error(600), remoteErr: error(601), saved: g(501) ? str(g(501)) : '',
+      resumable: g(900)?.value === 1, fatal: has(600, 4) || has(601, 4), remotePaused: !!g(601), remoteMustAct: has(601, 3) };
   });
 }
+const actWait = () => (timeout > 0 && Number.isFinite(timeout) ? Math.min(timeout, 15) : 15);   // seconds accept and decline give the engine to act
 const describe = (t) => `${t.status}${t.err ? ` err=${safe(t.err)}` : ''}${t.remoteErr ? ` remote=${safe(t.remoteErr)}` : ''}`;
+// Why the engine would refuse to resume a paused transfer. It resumes only when both sides have reported the pause, neither
+// error is fatal, and the other device doesn't have to fix something first.
+function cantResume(t) {
+  if (t.fatal) return 'Blip marks its error as final, so it has to be sent again';
+  if (!t.remotePaused) return 'the other device has not reported that it paused too. Open Blip there, then try again';
+  if (t.remoteMustAct) return 'the other device has to fix its error first. Open Blip there and resume it';
+  return 'Blip says it is not resumable right now. Open Blip on the other device, then try again';
+}
+// The engine takes an acceptance only for an Invited transfer; a paused one needs its own event. The engine also retries a
+// lost connection by itself, so the transfer may go back to Paused and leave it again while we watch.
+async function resume(t) {
+  const partial = 'blip leaves any partial file in place';
+  if (flag.dir) die(`${safe(t.id)} is Paused; --dir can't change where a transfer that has started is saved`);
+  if (!t.resumable) die(`can't resume ${safe(t.id)}: ${cantResume(t)}. ${describe(t)}; ${partial}`);
+  await dispatch('TransferResume', s(1, t.id));
+  const deadline = Date.now() + actWait() * 1000; let now;
+  for (;;) { now = (await transfers()).find((x) => x.id === t.id); if (!now || ['Active', 'Completed', 'Cancelled'].includes(now.status) || Date.now() > deadline) break; await sleep(500); }
+  if (!now) die(`${safe(t.id)} is no longer listed in Blip; ${partial}`);
+  if (['Paused', 'Cancelled'].includes(now.status)) die(`${safe(t.id)} did not resume: ${describe(now)}; ${partial}`);
+  if (!['Active', 'Completed'].includes(now.status)) console.error('waiting for the other device: keep Blip open there');
+  console.log(`${safe(t.id)}\t${now.status}`);
+}
 // Same id file the app itself uses, so a later sign-in replaces this device instead of adding another.
 function dedupeId() {
   const path = `${DATA}/hardwareinfo/device-dedupe-id.txt`;
@@ -555,7 +587,14 @@ if (cmd === 'decline') {
 if (cmd === 'stop') { await stop(); process.exit(0); }
 // status reads the state once and never starts Blip, even if it stops between two calls.
 const current = cmd === 'status' && await getState().catch((e) => { if (e.syscall === 'connect' && ['ENOENT', 'ECONNREFUSED'].includes(e.code)) return null; throw e; });
-if (cmd === 'status' && !current) { console.log('Blip is not running (run: blip start)'); process.exit(1); }
+if (cmd === 'status' && !current) {
+  const left = pidFileState();
+  if (left === 'alive') console.log(`Blip was started but does not answer yet (if this lasts, see ${LOG}, then run: blip stop)`);
+  else console.log('Blip is not running (run: blip start)');
+  if (left === 'gone') console.log(`it ended without blip stop: it exited, was killed, or this machine restarted (its last output: ${LOG})`);
+  if (left !== 'alive') console.log('until it runs, nothing arrives here and paused transfers stay paused');
+  process.exit(1);
+}
 const started = cmd !== 'status' && await start();
 if (cmd !== 'status') await ensureReceiveFolder();
 if (cmd === 'start') {
@@ -642,19 +681,21 @@ if (cmd === 'start') {
     if (!t) die(`no such transfer: ${safe(args[0])}`);
     if (t.direction !== 'in') die(`${safe(t.id)} is an outgoing transfer; only incoming ones can be ${cmd}ed`);
     if (['Completed', 'Cancelled'].includes(t.status)) die(`${safe(t.id)} is already ${t.status}; nothing to ${cmd}`);
+    if (cmd === 'decline' && t.status !== 'Invited') die(`${safe(t.id)} is ${t.status}; only a transfer that waits to be accepted can be declined`);
+    if (cmd === 'accept' && t.status === 'Paused') { await resume(t); process.exit(0); }
     targets = [t];
   } else {
     targets = all.filter((t) => t.direction === 'in' && t.status === 'Invited');
+    for (const t of all) if (cmd === 'accept' && t.direction === 'in' && t.status === 'Paused') console.error(`${safe(t.id)} is paused (${t.resumable ? `to resume it: blip accept ${safe(t.id)}` : cantResume(t)})`);
     if (!targets.length) { console.error('no incoming transfer is waiting to be accepted'); process.exit(0); }
   }
   let dir = '';
   if (flag.dir) { dir = resolve(flag.dir); mkdirSync(dir, { recursive: true }); }
-  const waitMs = timeout > 0 && Number.isFinite(timeout) ? Math.min(timeout, 15) * 1000 : 15000;
   let failed = false;
   for (const t of targets) {
     await dispatch(cmd === 'accept' ? 'TransferAcceptanceRequested' : 'TransferDeclineRequested', Buffer.concat([s(1, t.id), ...(dir ? [s(2, dir)] : [])]));
     // Wait for the engine to act on it; an accept that fails on its side leaves the transfer Invited with an error.
-    const deadline = Date.now() + waitMs; let now;
+    const deadline = Date.now() + actWait() * 1000; let now;
     for (;;) { now = (await transfers()).find((x) => x.id === t.id); if (!now || now.status !== 'Invited' || Date.now() > deadline) break; await sleep(500); }
     if (!now) console.log(`${safe(t.id)}\t${cmd === 'accept' ? 'accepted' : 'declined'}`);
     else if (now.status === 'Invited') { failed = true; console.error(`${safe(t.id)} is still Invited after ${cmd}: ${describe(now)}`); }
