@@ -465,6 +465,14 @@ The transfer was created, but the other device never finished it. The usual caus
 
 Don't run the same `send` again right away. The first transfer is still queued, and a second one would deliver the files twice.
 
+## Report a problem
+
+[Open an issue](https://github.com/SahilUX/cli-for-blip/issues/new) on GitHub. Say what you ran, what you expected, and what `blip` printed, with its exit code. Add your OS and its version, `node --version`, and the commit your clone is on (`git rev-parse --short HEAD`).
+
+Issues are public. Before you post, remove people's names, email addresses, device names and ids, file names, and network addresses. Don't attach `app.log`: copy only the lines that matter. Never post a sign-in code, `state.dat`, or raw engine state, because they give access to your account.
+
+This is for problems with this CLI. For your Blip account or Blip's own apps, contact Blip. Blip doesn't support this project.
+
 ## For Nerds
 
 ### What we reverse engineered
