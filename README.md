@@ -216,7 +216,7 @@ Active
 Completed
 ```
 
-On a terminal, a line under `Active` shows how much of the transfer has gone out, such as `42%  12.6 MB of 30.0 MB`, and updates about once a second. It stops at 99% until Blip reports `Completed`. When stderr is a pipe or a file, or `TERM` is `dumb`, `send` prints only the state lines, with no control characters. The progress line is tested against a fake Blip only.
+On a terminal, a line under `Active` shows how much of the transfer has gone out, such as `42%  12.6 MB of 30.0 MB`, and updates about once a second. It stops at 99% until Blip reports `Completed`. When stderr is a pipe or a file, or `TERM` is `dumb`, `send` prints only the state lines, with no control characters. The progress line has been seen with one real 100 MB send on Linux, which took about 3 seconds. Slower sends are tested against a fake Blip only.
 
 The exact states you see depend on how quickly the other device answers. The first line may read `not created yet` for a moment before the transfer shows up. If Blip reports an error, the line ends with ` err=` and the local error text, ` remote=` and the other device's error text, or both. The full list of states is in [For Nerds](#for-nerds).
 
