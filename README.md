@@ -164,10 +164,12 @@ The proof is only as good as the engine's own check. The engine counts a reply a
 Every command except `status` and `stop` starts the native engine if it isn't running yet. A detached `blip-core` process loads the library directly. It keeps running after the command exits, so later commands are fast and your other devices can reach this one. On Linux, no desktop login or display is needed. On macOS, unattended and SSH use have not been verified (see [macOS file access](#macos-file-access)).
 
 ```sh
-blip status   # is Blip running (exit code 1 if not), and who is signed in
+blip status   # is Blip running (exit code 1 if not), and who is signed in; never starts it
 blip start    # start it now
 blip stop     # stop it
 ```
+
+When Blip isn't running, `status` also says if it ended without `blip stop`, for example because it exited or the machine restarted. While Blip is down, nothing arrives and paused transfers stay paused. A Blip that `blip` started but that doesn't answer yet is reported as such, also with exit code 1.
 
 The engine's output goes to `app.log` in the platform log directory listed above. Each start moves the previous log to `app.log.1`, so the log of an app that runs for months keeps growing until the next restart. The engine keeps temporary files in `tmp` in that directory, which `blip stop` removes. Only you can read the directory, the logs, and those temporary files.
 
@@ -331,10 +333,19 @@ blip transfers               # incoming ones show as "in"; a finished one ends w
 blip accept <id>             # accept one incoming transfer that is waiting (state Invited)
 blip accept                  # accept every incoming transfer that is waiting
 blip accept <id> --dir ~/x   # accept it and save it into that folder
+blip accept <id>             # also resumes an incoming transfer that is Paused
 blip decline <id>            # decline an incoming transfer
 ```
 
-`accept` and `decline` wait up to 15 seconds (or `BLIP_TIMEOUT_S`, if smaller) for Blip to act, then print the new state: `<id>`, a tab, and `Active`, `Completed`, `declined` or similar. If the transfer is still `Invited`, they print the error Blip reports and exit with code 1. They refuse outgoing transfers and finished ones. A transfer that got stuck on a missing folder can be accepted again once the folder exists.
+`accept` and `decline` wait up to 15 seconds (or `BLIP_TIMEOUT_S`, if smaller) for Blip to act, then print the new state: `<id>`, a tab, and `Active`, `Completed`, `declined` or similar. If the transfer is still `Invited`, they print the error Blip reports and exit with code 1. They refuse outgoing transfers and finished ones. `decline` also refuses a transfer that has already started. A transfer that got stuck on a missing folder can be accepted again once the folder exists.
+
+### Resume a paused transfer
+
+A transfer that loses its connection partway goes to `Paused` with an error, such as `unexpected EOF`. Blip's engine retries a lost connection several times by itself, and only while it runs: `blip status` tells you, and `blip start` starts it. If the transfer stays `Paused`, open Blip on the sending device and run `blip accept <id>`. It asks the engine to resume, waits as described above, and prints the new state. `Pending` means the engine is still waiting for the other device. If the transfer is `Paused` again, `accept` prints the error and exits with code 1.
+
+The engine resumes a transfer only when both devices have reported the pause, neither error is final, and the other device has nothing to fix first. Otherwise `accept` says what stands in the way and exits with code 1. `--dir` doesn't work here, because the transfer already has a folder. `accept` without an id doesn't resume anything, but it lists the paused transfers.
+
+A paused transfer can leave a partial `.blipdownload` file in the receive folder. `blip` never deletes it, because a resume may need it. Resuming is tested against a fake Blip only, not yet with a real transfer.
 
 ## Devices and transfers
 
@@ -359,7 +370,7 @@ Control characters in names, ids, and error texts from Blip are printed as `\uXX
 | Code | Meaning |
 |---|---|
 | 0 | Success. For `send`, the transfer completed |
-| 1 | Error: not signed in, a failed or cancelled transfer, an unknown or ambiguous device, an unknown transfer id, an `accept` or `decline` that Blip did not act on, an unknown or ambiguous contact, a missing or refused path, Blip not running (`status`), or Blip failed to start or stop |
+| 1 | Error: not signed in, a failed or cancelled transfer, an unknown or ambiguous device, an unknown transfer id, an `accept` or `decline` that Blip did not act on, a paused transfer that did not resume, an unknown or ambiguous contact, a missing or refused path, Blip not running (`status`), or Blip failed to start or stop |
 | 2 | Wrong usage, such as `send` with no path, an empty path, no device to send to, or an invalid `BLIP_TIMEOUT_S`, `decline` with no id, an unknown `auto-accept` value, or `--to` together with `--to-contact` |
 | 3 | `send` gave up waiting, or lost contact with Blip after creating the transfer. The transfer stays queued in Blip. Also `logout` when Blip did not sign out in time or stopped answering |
 | 4 | `logout` signed out on this machine, but Blip did not confirm removing the device from your account. See [Sign in](#sign-in) |
@@ -516,7 +527,7 @@ DRPC frames look like this: `control byte | varint stream | varint message | var
 
 Signing in is two events: `event.SendRegistrationCodeRequested{email, device_name}`, then `event.RegistrationRequested{code, device_dedupe_id, device_name, device_kind}`. `Registration.status` goes 0 NotStarted, 1 SendingCode, 2 CodeSent, 3 Registering, and errors land in `Registration.error` (tag 999). The dedupe id is the first 36 characters of `hardwareinfo/device-dedupe-id.txt` in the session data directory (see [Platform paths](#platform-paths)), so signing in again replaces this device instead of adding one. On Linux it is the file the desktop app uses too; on macOS it belongs to the separate CLI profile. If the file doesn't exist yet, `blip login` creates it with a new random UUID. If it doesn't start with a UUID, `login` stops and names the file. Signing out is `event.RemoveDeviceThenLogout{}`. The engine sends one `DELETE /devices/<id>` for its own device. A failure only logs `removing device` and an error. After a success it logs an `InsertAnalyticsEvent` named `DeviceRemove` with the device id. Either way it then signs out, so `logout` looks for that success line in the log.
 
-Receiving: `event.TransferAcceptanceRequested{transfer_id, save_path}` (the path is optional), `event.TransferDeclineRequested{transfer_id}`, `event.TransferSetAutoAccept{auto_accept}` and `event.TransferSetCustomDefaultSavePath{path}`. `State.config` (tag 100) holds `auto_accept_disabled` (tag 2) and `custom_default_save_path` (tag 4); with no custom path the engine saves to `~/Downloads`. A transfer's saved location is tag 501. A signed-out engine logs these events but did not report the change in `State.config`, and a signed-in engine hasn't been checked, so `folder <path>` and `auto-accept on|off` require a sign-in and fail with a timeout if Blip never reports the change.
+Receiving: `event.TransferAcceptanceRequested{transfer_id, save_path}` (the path is optional), `event.TransferDeclineRequested{transfer_id}`, `event.TransferResume{transfer_id}`, `event.TransferSetAutoAccept{auto_accept}` and `event.TransferSetCustomDefaultSavePath{path}`. `State.config` (tag 100) holds `auto_accept_disabled` (tag 2) and `custom_default_save_path` (tag 4); with no custom path the engine saves to `~/Downloads`. A transfer's saved location is tag 501. The engine takes an acceptance or a decline only while the transfer is Invited, and a resume only while it is Paused and `is_resumable` (tag 900) is set. The local error (tag 600) and the other device's error (tag 601) hold a message (tag 2), `action_required` (3) and `fatal` (4). These come from the schema embedded in both pinned engines and the Linux engine's code. A signed-out engine logs these events but did not report the change in `State.config`, and a signed-in engine hasn't been checked, so `folder <path>` and `auto-accept on|off` require a sign-in and fail with a timeout if Blip never reports the change.
 
 Contacts: the same `State.users` map lists accepted contacts next to you. A user has `email` (tag 1), `display_name` (2), `devices` (7), `id` (8, the same as the map key), a flag at tag 9, and `is_self` (10). `blip` reads tag 9 = 1 as "accepted contact" and checks that the user isn't you. That is inferred, not confirmed from Blip's code: on the one account it was checked on, the users carrying the flag were exactly the users other than you who have devices listed, and no other user had it. A contact's device has `id` (1) and a kind number (2) and no name. If a flagged user has no email, or its id differs from its key, `blip` stops with `can't read your contacts` rather than guess.
 

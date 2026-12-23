@@ -35,7 +35,7 @@ function encodeState(st) {
   parts.push(ld(500, Buffer.concat(users)));
   if (st.synced ?? true) parts.push(ld(400, vi(3, 1)));          // Messaging.initial_sync_complete
   if (st.config) parts.push(ld(100, Buffer.concat([vi(2, st.config.autoAcceptDisabled ? 1 : 0), ...(st.config.folder ? [s(4, st.config.folder)] : [])])));
-  for (const t of st.transfers) parts.push(ld(600, Buffer.concat([s(1, t.id), ld(2, Buffer.concat([vi(700, t.direction ?? 2), vi(800, t.status), ...(t.saved ? [s(501, t.saved)] : []), ...(t.err ? [ld(600, s(2, t.err))] : [])]))])));
+  for (const t of st.transfers) parts.push(ld(600, Buffer.concat([s(1, t.id), ld(2, Buffer.concat([vi(700, t.direction ?? 2), vi(800, t.status), ...(t.saved ? [s(501, t.saved)] : []), ...(t.err ? [ld(600, s(2, t.err))] : []), ...(t.more ?? [])]))])));   // more: further fields, already encoded
   return ld(2, Buffer.concat(parts));
 }
 
@@ -68,6 +68,7 @@ async function fakeBlip(dir, st, { garbage = false } = {}) {
         if (name === 'TransferInviteRequested' && st.failAfterInvite) st.failing = true;
         const acted = st.transfers.find((t) => ev[0] && t.id === str(ev[0]));
         if (acted && name === 'TransferAcceptanceRequested' && st.afterAccept) acted.status = st.afterAccept;
+        if (acted && name === 'TransferResume' && acted.status === 6 && acted.resumable && st.afterResume) { acted.status = st.afterResume; }   // the engine's own conditions
         if (acted && name === 'TransferDeclineRequested') st.transfers.splice(st.transfers.indexOf(acted), 1);
         if (name === 'SendRegistrationCodeRequested') st.reg = 2;      // CodeSent
         if (name === 'RemoveDeviceThenLogout') { st.onLogout?.(); if (!st.stuck) st.email = ''; if (st.dieOnLogout) st.failing = true; }
@@ -305,8 +306,34 @@ test('status does not start Blip', async () => {
   const r = await blip(home, join(home, 'no-sock'), ['status']);
   rmSync(home, { recursive: true, force: true });
   assert.equal(r.code, 1);
-  assert.equal(r.out, 'Blip is not running (run: blip start)\n');
+  assert.equal(r.out, 'Blip is not running (run: blip start)\nuntil it runs, nothing arrives here and paused transfers stay paused\n');
   assert.equal(r.err, '');
+});
+
+test('status says when Blip ended without blip stop, every time it is asked', { skip: process.platform !== 'linux' }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'blip-cli-test-')));
+  const { own } = paths(home); mkdirSync(own, { recursive: true });
+  writeFileSync(join(own, 'pid'), '4194999 1');                          // above the kernel's highest pid, so no such process
+  const first = await blip(home, join(home, 'no-sock'), ['status']);
+  const again = await blip(home, join(home, 'no-sock'), ['status']);
+  rmSync(home, { recursive: true, force: true });
+  assert.equal(first.code, 1);
+  assert.match(first.out, /^Blip is not running \(run: blip start\)\nit ended without blip stop: .*app\.log\)\n/);
+  assert.equal(again.out, first.out);
+});
+
+test('status tells a Blip that is still starting from one that is not running', { skip: process.platform !== 'linux' }, async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'blip-cli-test-')));
+  const { own } = paths(home); mkdirSync(own, { recursive: true });
+  const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+  const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+  writeFileSync(join(own, 'pid'), `${child.pid} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`);
+  const r = await blip(home, join(home, 'no-sock'), ['status']);
+  child.kill();
+  rmSync(home, { recursive: true, force: true });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /^Blip was started but does not answer yet/);
+  assert.doesNotMatch(r.out, /not running/);
 });
 
 test('status reads Blip once and never starts it, even if Blip stops meanwhile', async () => {
@@ -557,6 +584,81 @@ test('accept and decline refuse outgoing, finished and unknown transfers', async
   assert.equal(fin.code, 1); assert.match(fin.err, /already Completed/);
   assert.equal(none.code, 1); assert.match(none.err, /no such transfer: nope/);
   assert.equal(bare.code, 2);
+  assert.equal(st.events.length, 0);
+});
+
+const EOF = 'unpack-files: copy: read: unexpected EOF';
+const failure = (tag, msg, flags = []) => ld(tag, Buffer.concat([s(2, msg), ...flags.map((f) => vi(f, 1))]));   // TransferErr: action_required 3, fatal 4
+const PAUSED = ({ resumable = true, fatal, remoteErr = 'connection lost', remoteMustAct, remoteFatal } = {}) => IN('t1', 6, { resumable, more: [
+  failure(600, EOF, fatal ? [4] : []), ...(remoteErr ? [failure(601, remoteErr, [...(remoteMustAct ? [3] : []), ...(remoteFatal ? [4] : [])])] : []), ...(resumable ? [vi(900, 1)] : [])] });
+
+test('accept resumes a paused incoming transfer with the resume event, not an acceptance', async () => {
+  for (const [afterResume, out] of [[5, 't1\tActive\n'], [8, 't1\tCompleted\n']]) {
+    const st = { email: 'me@example.com', users: [ME], transfers: [PAUSED()], afterResume };
+    const { home, sock, done } = await setup(st);
+    const r = await blip(home, sock, ['accept', 't1']);
+    done();
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out, out);
+    assert.deepEqual(st.events.map((e) => [e.name, str(e.ev[0])]), [['TransferResume', 't1']]);
+  }
+});
+
+test('a resume that still waits for the other device says so', async () => {
+  const st = { email: 'me@example.com', users: [ME], transfers: [PAUSED()], afterResume: 4 };
+  const { home, sock, done } = await setup(st);
+  const r = await blip(home, sock, ['accept', 't1'], { BLIP_TIMEOUT_S: '1' });
+  done();
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, 't1\tPending\n');
+  assert.match(r.err, /waiting for the other device/);
+});
+
+test('a resume that Blip does not act on, or cancels, fails with the error', async () => {
+  for (const [afterResume, status] of [[undefined, 'Paused'], [9, 'Cancelled']]) {
+    const st = { email: 'me@example.com', users: [ME], transfers: [PAUSED()], afterResume };
+    const { home, sock, done } = await setup(st);
+    const r = await blip(home, sock, ['accept', 't1'], { BLIP_TIMEOUT_S: '1' });
+    done();
+    assert.equal(r.code, 1);
+    assert.match(r.err, new RegExp(`t1 did not resume: ${status} err=unpack-files: .*partial file in place`));
+    assert.equal(r.out, '');
+  }
+});
+
+test('a paused transfer Blip would not resume gets the reason, and no event', async () => {
+  const cases = [
+    [{ remoteErr: '' }, /has not reported that it paused too/],
+    [{ fatal: true }, /has to be sent again/],
+    [{ remoteFatal: true }, /has to be sent again/],
+    [{ remoteMustAct: true }, /has to fix its error first/],
+    [{}, /not resumable right now/],
+  ];
+  for (const [more, why] of cases) {
+    const st = { email: 'me@example.com', users: [ME], transfers: [PAUSED({ resumable: false, ...more })], afterResume: 5 };
+    const { home, sock, done } = await setup(st);
+    const r = await blip(home, sock, ['accept', 't1']);
+    done();
+    assert.equal(r.code, 1);
+    assert.match(r.err, why); assert.match(r.err, /Paused err=unpack-files/); assert.match(r.err, /partial file in place/);
+    assert.equal(st.events.length, 0);
+  }
+});
+
+test('a paused transfer cannot move to another folder or be declined, and accept without an id only points to it', async () => {
+  const st = { email: 'me@example.com', users: [ME], transfers: [PAUSED()], afterResume: 5 };
+  const { home, sock, done } = await setup(st);
+  const dir = await blip(home, sock, ['accept', 't1', '--dir', 'elsewhere']);
+  const made = existsSync(join(home, 'elsewhere'));
+  const decline = await blip(home, sock, ['decline', 't1']);
+  const all = await blip(home, sock, ['accept']);
+  st.transfers = [PAUSED({ resumable: false, fatal: true })];
+  const final = await blip(home, sock, ['accept']);
+  done();
+  assert.equal(final.code, 0); assert.match(final.err, /t1 is paused \(Blip marks its error as final/);
+  assert.equal(dir.code, 1); assert.match(dir.err, /--dir can't change/); assert.equal(made, false);
+  assert.equal(decline.code, 1); assert.match(decline.err, /t1 is Paused; only a transfer that waits to be accepted can be declined/);
+  assert.equal(all.code, 0); assert.match(all.err, /t1 is paused \(to resume it: blip accept t1\)/);
   assert.equal(st.events.length, 0);
 });
 
