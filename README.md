@@ -218,6 +218,8 @@ Active
 Completed
 ```
 
+On a terminal, a line under `Active` shows how much of the transfer has gone out, such as `42%  12.6 MB of 30.0 MB`, and updates about once a second. It stops at 99% until Blip reports `Completed`. When stderr is a pipe or a file, or `TERM` is `dumb`, `send` prints only the state lines, with no control characters. The progress line has been seen with one real 100 MB send on Linux, which took about 3 seconds. Slower sends are tested against a fake Blip only.
+
 The exact states you see depend on how quickly the other device answers. The first line may read `not created yet` for a moment before the transfer shows up. If Blip reports an error, the line ends with ` err=` and the local error text, ` remote=` and the other device's error text, or both. The full list of states is in [For Nerds](#for-nerds).
 
 Several files, folders, or a mix go in one transfer:
@@ -531,7 +533,7 @@ Receiving: `event.TransferAcceptanceRequested{transfer_id, save_path}` (the path
 
 Contacts: the same `State.users` map lists accepted contacts next to you. A user has `email` (tag 1), `display_name` (2), `devices` (7), `id` (8, the same as the map key), a flag at tag 9, and `is_self` (10). `blip` reads tag 9 = 1 as "accepted contact" and checks that the user isn't you. That is inferred, not confirmed from Blip's code: on the one account it was checked on, the users carrying the flag were exactly the users other than you who have devices listed, and no other user had it. A contact's device has `id` (1) and a kind number (2) and no name. If a flagged user has no email, or its id differs from its key, `blip` stops with `can't read your contacts` rather than guess.
 
-Sending is three events: `event.TransferCreateRequested{transfer_id, peer_id}`, `event.TransferAddContentRequested{transfer_id, locations[]}` and `event.TransferInviteRequested{transfer_id, peer_id}`, where `blip.PeerId{user_id, device_id}`. With an empty `device_id` the engine sends to the person and Blip notifies all their devices; `send --to-contact` uses that unless you pin a device. Transfer status (tag 800): 1 Created, 2 InviteRequested, 3 Invited, 4 Pending, 5 Active, 6 Paused, 7 ResumeRequested, 8 Completed, 9 Cancelled.
+Sending is three events: `event.TransferCreateRequested{transfer_id, peer_id}`, `event.TransferAddContentRequested{transfer_id, locations[]}` and `event.TransferInviteRequested{transfer_id, peer_id}`, where `blip.PeerId{user_id, device_id}`. With an empty `device_id` the engine sends to the person and Blip notifies all their devices; `send --to-contact` uses that unless you pin a device. A transfer's progress in bytes is tag 1100, and its file and folder sizes are in `archive_stub` (tag 400). Transfer status (tag 800): 1 Created, 2 InviteRequested, 3 Invited, 4 Pending, 5 Active, 6 Paused, 7 ResumeRequested, 8 Completed, 9 Cancelled.
 
 The method names and field numbers come from the Wire-generated protobuf classes in the Blip 1.2.6 Linux app (`rpc.DispatchRequest`, `net.blip.libblip.event.*` and `net.blip.libblip.frontend.{State,Registration,Auth,Transfer,Users}`). See [LEGAL.md](LEGAL.md) for what that review covered and what it didn't settle.
 

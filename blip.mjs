@@ -63,7 +63,16 @@ const entries = (list, tag) => list.filter((f) => f.tag === tag).map((f) => { co
 // Text that came from Blip (names, ids, errors) is printed with control and bidi characters escaped.
 const safe = (v) => String(v).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const die = (msg, code = 1) => { console.error(msg); process.exit(code); };
+// send's progress line, rewritten in place. Only a terminal gets it: a pipe or a log sees no bar and no control characters.
+let barShown = false;
+process.stderr.on('error', () => {});                                                       // a terminal that was closed must not end a send; console.error ignores it too
+const clearBar = () => { if (barShown) process.stderr.write('\r\x1b[K'); barShown = false; };
+const canDraw = () => process.stderr.isTTY && process.env.TERM !== 'dumb';
+const drawBar = (text) => {
+  clearBar();
+  process.stderr.write(text.slice(0, Math.max(0, (process.stderr.columns || 80) - 1))); barShown = true;
+};
+const die = (msg, code = 1) => { clearBar(); console.error(msg); process.exit(code); };
 const gateDie = (msg) => die(msg, 5);                                                      // exit 5: the send-to-contacts gate said no, so ask the person
 const key = (n) => n.normalize('NFC').toLowerCase();
 // True when a path, or any hop of a link chain behind it, is under /dev, /proc or /sys. Checking each hop matters: /proc/self/fd links resolve to some other file.
@@ -273,8 +282,8 @@ async function ownDevices() {
   }
 }
 const unsyncedNote = () => `Blip has not finished syncing your devices with its server after ${syncWait()} s (is this machine online?), so this list may be out of date`;
-async function transfers() {
-  return entries(await getState(), 600).map(({ key, val }) => {
+async function transfers(st) {
+  return entries(st ?? await getState(), 600).map(({ key, val }) => {
     const t = fields(val); const g = (n) => t.find((f) => f.tag === n);
     const error = (n) => (g(n) ? str(fields(g(n).value).find((f) => f.tag === 2)) : '');  // 600 local error, 601 the other device's error
     const has = (n, tag) => !!g(n) && fields(g(n).value).find((f) => f.tag === tag)?.value === 1;      // TransferErr: action_required 3, fatal 4
@@ -345,6 +354,22 @@ async function ensureReceiveFolder() {
   try { folder = receiveSettings(await getState()).folder; } catch { return; }              // best effort: the command itself reports a broken Blip
   try { if (mkdirSync(folder, { recursive: true })) console.error(`created ${safe(folder)} for incoming files`); }
   catch (e) { console.error(`warning: can't use ${safe(folder)} for incoming files: ${safe(e.message)} (set another with: blip folder <path>)`); }
+}
+// How far a transfer is. Transfer.progress (1100) is in bytes and counts what the engine streams, so it can run slightly
+// past the total. That comes from archive_stub (400): items (1), each a file (1) or a folder summary (4) with its size (1).
+function progressText(st, id) {
+  const t = fields(entries(st, 600).find((e) => e.key === id)?.val ?? Buffer.alloc(0));
+  const num = (list, tag) => { const v = list.find((f) => f.tag === tag)?.value; return typeof v === 'number' ? v : 0; };
+  const items = entries(fields(t.find((f) => f.tag === 400)?.value ?? Buffer.alloc(0)), 1);
+  const total = items.reduce((sum, { val }) => { const it = fields(val).find((f) => f.tag === 1 || f.tag === 4); return sum + (it ? num(fields(it.value), 1) : 0); }, 0);
+  const done = num(t, 1100);
+  if (!total) return size(done);
+  return `${Math.min(99, Math.floor((done / total) * 100))}%  ${size(Math.min(done, total))} of ${size(total)}`;   // 100% is for Completed to say
+}
+function size(n) {
+  const units = ['B', 'kB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 999.95 && i < units.length - 1) { n /= 1000; i++; }
+  return `${i ? n.toFixed(1) : n} ${units[i]}`;
 }
 const config = () => { try { const c = JSON.parse(readFileSync(CONFIG, 'utf8')); return c && typeof c === 'object' ? c : {}; } catch { return {}; } };
 
@@ -775,9 +800,11 @@ if (cmd === 'start') {
   console.error(`transfer ${id} -> ${safe(label)}`);
   const begun = Date.now(), deadline = begun + timeout * 1000; let last = '';
   for (;;) {
-    const t = (await transfers()).find((x) => x.id === id);
+    const st = await getState();
+    const t = (await transfers(st)).find((x) => x.id === id);
     const line = t ? describe(t) : 'not created yet';
-    if (line !== last) { console.error(line); last = line; }
+    if (line !== last) { clearBar(); console.error(line); last = line; }
+    if (t?.status === 'Active' && canDraw()) { let text = ''; try { text = progressText(st, id); } catch {} if (text) drawBar(text); }   // display only: sizes blip can't read must not end the send
     if (t?.status === 'Completed') process.exit(0);
     if (t?.status === 'Cancelled' || t?.err || t?.remoteErr) die(`transfer ${id} ${t.status === 'Cancelled' ? 'was cancelled' : 'failed'}; Blip may still list it (check: blip transfers ${id})`);
     if (!t && Date.now() - begun > 30000) die(`Blip did not create transfer ${id}, see ${LOG}`);
